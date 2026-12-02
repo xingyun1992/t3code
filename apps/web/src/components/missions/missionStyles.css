@@ -1286,6 +1286,31 @@
   color: var(--info, #3b82f6);
 }
 
+.t3m-policy-chip[data-tone="danger"] {
+  border-color: color-mix(in srgb, var(--destructive, #ef4444) 65%, var(--border));
+  background: color-mix(in srgb, var(--destructive, #ef4444) 16%, transparent);
+  color: var(--destructive, #ef4444);
+  font-weight: 640;
+}
+
+.t3m-breaker-alert {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--destructive, #ef4444) 60%, var(--border));
+  background: color-mix(in srgb, var(--destructive, #ef4444) 14%, var(--card, #18181b));
+  color: var(--foreground);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.t3m-quick-wave-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
 .t3m-policy-quick-btn {
   padding: 2px 8px;
   border-radius: 6px;

@@ -6,9 +6,12 @@ import {
   buildNodeLineage,
   buildPolicyUpdatePrompt,
   buildWatchdogTaskPrompt,
+  buildWaveCapBreakerPrompt,
   cleanCommandPreview,
   cleanDisplayPrompt,
+  countWavesFromProjection,
   discoverMissionSummaries,
+  evaluateWaveCapState,
   extractInlineFileChangeDiff,
   extractLatestCheckpointTurnCount,
   extractMissionBoardPlan,
@@ -277,6 +280,43 @@ describe("missionLogic", () => {
     expect(graph.nodesById.has("mission-B")).toBe(false);
     expect(graph.nodesById.has("child-B1")).toBe(false);
     expect(graph.nodesById.has("child-B2")).toBe(false);
+  });
+
+  it("counts waves accurately, trips hard wave-cap breaker once per cap, and re-arms on cap raise", () => {
+    const waves = countWavesFromProjection({
+      runs: [
+        { id: "r1", ordinal: 1 },
+        { id: "r2", ordinal: 2 },
+        { id: "r3", ordinal: 3 },
+      ],
+      subagents: [
+        { id: "s1", runId: "r1", startedAt: "2026-12-02T10:00:00Z" },
+        { id: "s2", runId: "r1", startedAt: "2026-12-02T10:00:05Z" },
+        { id: "s3", runId: "r2", startedAt: "2026-12-02T10:20:00Z" },
+        { id: "s4", runId: "r3", startedAt: "2026-12-02T10:40:00Z" },
+      ],
+    });
+    expect(waves).toBe(3);
+
+    const policy = normalizeMissionPolicy({ maxWaves: 3, autoLoop: true, updatedAt: 1000 });
+    expect(evaluateWaveCapState(policy, 2, { hasExplicitPolicy: true }).shouldTripBreaker).toBe(false);
+    const atCap = evaluateWaveCapState(policy, 3, { hasExplicitPolicy: true });
+    expect(atCap.capReached).toBe(true);
+    expect(atCap.remainingWaves).toBe(0);
+    expect(atCap.shouldTripBreaker).toBe(true);
+
+    const tripped = normalizeMissionPolicy({ ...policy, breakerTrippedForCap: 3 });
+    expect(evaluateWaveCapState(tripped, 3, { hasExplicitPolicy: true }).shouldTripBreaker).toBe(false);
+
+    const raised = normalizeMissionPolicy({ ...tripped, maxWaves: 5, breakerTrippedForCap: null });
+    expect(evaluateWaveCapState(raised, 3, { hasExplicitPolicy: true }).remainingWaves).toBe(2);
+    expect(evaluateWaveCapState(raised, 5, { hasExplicitPolicy: true }).shouldTripBreaker).toBe(true);
+
+    const hardMsg = buildPolicyUpdatePrompt(policy, { currentWave: 4, missionTitle: "采购迁移" });
+    expect(hardMsg).toContain("[T3_MISSION_WAVE_CAP_REACHED]");
+    expect(buildWaveCapBreakerPrompt(policy, { currentWave: 3, missionTitle: "采购迁移" })).toContain(
+      "当前已执行第 3 波次",
+    );
   });
 
   it("generates coordinator prompt and extracts checkpoint/review diffs", () => {

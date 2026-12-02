@@ -1384,15 +1384,29 @@ export interface MissionPolicy {
   readonly acceptanceCriteria: string;
   readonly completionMarker: string;
   readonly scheduledTaskId: string | null;
+  readonly breakerTrippedForCap: number | null;
+  readonly breakerTrippedAt: number;
   readonly updatedAt: number;
+}
+
+export interface MissionWaveCapState {
+  readonly currentWave: number;
+  readonly maxWaves: number;
+  readonly remainingWaves: number;
+  readonly capReached: boolean;
+  readonly capExceeded: boolean;
+  readonly alreadyTrippedForThisCap: boolean;
+  readonly shouldTripBreaker: boolean;
 }
 
 export interface MissionBoundScheduledTaskLike {
   readonly id: string;
   readonly title?: string | null;
   readonly enabled: boolean;
+  readonly projectId?: string | null;
   readonly threadId?: string | null;
   readonly schedule?: { readonly type?: string; readonly everyMs?: number } | null;
+  readonly workspaceStrategy?: unknown;
   readonly nextRunAt?: string | null;
   readonly lastRunStatus?: string | null;
   readonly runCount?: number | null;
@@ -1412,6 +1426,8 @@ export const DEFAULT_MISSION_POLICY: MissionPolicy = Object.freeze({
   acceptanceCriteria: "",
   completionMarker: "",
   scheduledTaskId: null,
+  breakerTrippedForCap: null,
+  breakerTrippedAt: 0,
   updatedAt: 0,
 });
 
@@ -1427,7 +1443,7 @@ export function normalizeMissionPolicy(
   const minSuggestedMax = Math.max(5, (Number(currentWave) || 0) + 2);
   const rawMax = Number(src.maxWaves);
   const maxWaves =
-    Number.isFinite(rawMax) && rawMax >= 1 ? Math.min(30, Math.round(rawMax)) : minSuggestedMax;
+    Number.isFinite(rawMax) && rawMax >= 1 ? Math.min(50, Math.round(rawMax)) : minSuggestedMax;
 
   const rawConc = Number(src.maxConcurrency);
   const maxConcurrency =
@@ -1444,6 +1460,10 @@ export function normalizeMissionPolicy(
   const watchdogMinutes =
     derivedMinutes ??
     (Number.isFinite(rawMins) && rawMins >= 1 ? Math.min(180, Math.round(rawMins)) : 10);
+
+  const rawTrippedCap = Number(src.breakerTrippedForCap);
+  const breakerTrippedForCap =
+    Number.isFinite(rawTrippedCap) && rawTrippedCap >= 1 ? Math.round(rawTrippedCap) : null;
 
   return {
     autoLoop: typeof src.autoLoop === "boolean" ? src.autoLoop : true,
@@ -1462,18 +1482,136 @@ export function normalizeMissionPolicy(
     completionMarker: typeof src.completionMarker === "string" ? src.completionMarker : "",
     scheduledTaskId:
       boundTask?.id ?? (typeof src.scheduledTaskId === "string" ? src.scheduledTaskId : null),
+    breakerTrippedForCap,
+    breakerTrippedAt: typeof src.breakerTrippedAt === "number" ? src.breakerTrippedAt : 0,
     updatedAt: typeof src.updatedAt === "number" ? src.updatedAt : 0,
   };
 }
 
+export function countWavesFromProjection(
+  projection: MissionProjectionLike | null | undefined,
+): number {
+  const subs = Array.isArray(projection?.subagents) ? projection.subagents : [];
+  if (subs.length === 0) return 0;
+
+  const runOrderMap = new Map<string, number>();
+  const runs = Array.isArray(projection?.runs) ? [...projection.runs] : [];
+  runs.sort((a, b) => {
+    const aOrd = typeof a?.ordinal === "number" ? a.ordinal : null;
+    const bOrd = typeof b?.ordinal === "number" ? b.ordinal : null;
+    if (aOrd !== null && bOrd !== null && aOrd !== bOrd) return aOrd - bOrd;
+    const aMs = parseIsoMs(a?.requestedAt ?? a?.createdAt ?? a?.startedAt) ?? 0;
+    const bMs = parseIsoMs(b?.requestedAt ?? b?.createdAt ?? b?.startedAt) ?? 0;
+    return aMs - bMs;
+  });
+  runs.forEach((r, idx) => {
+    const runKey = r?.id ?? r?.runId;
+    if (runKey) runOrderMap.set(runKey, typeof r?.ordinal === "number" ? r.ordinal : idx);
+  });
+
+  const ordered = subs
+    .map((s) => ({
+      parentRunId: s?.runId ?? null,
+      createdAtMs: parseIsoMs(s?.startedAt ?? s?.createdAt) ?? null,
+    }))
+    .sort((a, b) => {
+      const aRun =
+        a.parentRunId && runOrderMap.has(a.parentRunId)
+          ? (runOrderMap.get(a.parentRunId) ?? null)
+          : null;
+      const bRun =
+        b.parentRunId && runOrderMap.has(b.parentRunId)
+          ? (runOrderMap.get(b.parentRunId) ?? null)
+          : null;
+      if (aRun !== null && bRun !== null && aRun !== bRun) return aRun - bRun;
+      return (a.createdAtMs ?? Number.MAX_SAFE_INTEGER) - (b.createdAtMs ?? Number.MAX_SAFE_INTEGER);
+    });
+
+  let waves = 0;
+  let prevGroupKey: string | null = null;
+  let prevCreatedMs: number | null = null;
+  for (const item of ordered) {
+    let groupKey: string | null = null;
+    if (item.parentRunId) {
+      const ord = runOrderMap.get(item.parentRunId);
+      groupKey = ord !== undefined ? `run-idx:${ord}` : `run:${item.parentRunId}`;
+    }
+    if (groupKey !== null) {
+      if (groupKey !== prevGroupKey) {
+        waves += 1;
+        prevGroupKey = groupKey;
+      }
+    } else if (
+      prevCreatedMs === null ||
+      prevGroupKey !== null ||
+      (item.createdAtMs !== null && item.createdAtMs - prevCreatedMs > WAVE_TIME_GAP_MS)
+    ) {
+      waves += 1;
+      prevGroupKey = null;
+    }
+    if (item.createdAtMs !== null) prevCreatedMs = item.createdAtMs;
+  }
+  return waves;
+}
+
+export function evaluateWaveCapState(
+  policy: Partial<MissionPolicy> | null | undefined,
+  currentWave = 0,
+  options: { readonly hasExplicitPolicy?: boolean } = {},
+): MissionWaveCapState {
+  const safeCurrent = Math.max(0, Math.round(Number(currentWave) || 0));
+  const p = normalizeMissionPolicy(policy, { currentWave: safeCurrent });
+  const remainingWaves = Math.max(0, p.maxWaves - safeCurrent);
+  const capReached = safeCurrent >= p.maxWaves;
+  const capExceeded = safeCurrent > p.maxWaves;
+  const hasSavedPolicy = Boolean(options.hasExplicitPolicy) || p.updatedAt > 0;
+  const alreadyTrippedForThisCap = p.breakerTrippedForCap === p.maxWaves;
+  const shouldTripBreaker = hasSavedPolicy && capReached && !alreadyTrippedForThisCap;
+
+  return {
+    currentWave: safeCurrent,
+    maxWaves: p.maxWaves,
+    remainingWaves,
+    capReached,
+    capExceeded,
+    alreadyTrippedForThisCap,
+    shouldTripBreaker,
+  };
+}
+
+export function buildWaveCapBreakerPrompt(
+  policy: Partial<MissionPolicy>,
+  options: { readonly currentWave?: number; readonly missionTitle?: string } = {},
+): string {
+  const { currentWave = 0, missionTitle = "" } = options;
+  const p = normalizeMissionPolicy(policy, { currentWave });
+  const verifyHint = p.verificationCommand.trim()
+    ? `对当前进行中的子会话收齐后执行 \`${p.verificationCommand.trim()}\` 验收并合入`
+    : "对当前进行中的子会话收齐汇报、完成验收合入";
+  return `[T3_MISSION_WAVE_CAP_REACHED]
+⛔【编排指挥台硬熔断：已触达轮次上限】${missionTitle ? `（${missionTitle}）` : ""}
+
+系统按本主会话累计派发子会话的真实波次统计：**当前已执行第 ${currentWave} 波次（含历史全部子会话批次），已达到/超过用户设定的 ${p.maxWaves} 波次上限（剩余可派发波次 = 0）**。
+
+系统已自动执行以下硬保护动作：
+1. 已自动关闭本主会话的自动循环（\`autoLoop = false\`）；
+2. 已自动暂停本主会话绑定的原生定时巡检任务（Scheduled Task）。
+
+请你**立即严格遵守以下终止指令**：
+- **严禁再调用 \`delegate_task\` 派发任何新的子会话或下一波次**（无论你自己内部编号是第几批，以系统累计 ${currentWave}/${p.maxWaves} 波为准）；
+- 仅允许等待并收齐当前已在运行中的子会话汇报，${verifyHint}；
+- 收尾完成后，输出清晰汇总报告（已完成项、已合入提交、剩余未完成项）并停下等待用户人工决策（如需继续，用户会在指挥台调高波次上限）。`;
+}
+
 export function buildWatchdogTaskPrompt(
   policy: Partial<MissionPolicy>,
-  options: { readonly missionTitle?: string } = {},
+  options: { readonly missionTitle?: string; readonly currentWave?: number } = {},
 ): string {
-  const { missionTitle = "" } = options;
-  const p = normalizeMissionPolicy(policy);
+  const { missionTitle = "", currentWave = 0 } = options;
+  const p = normalizeMissionPolicy(policy, { currentWave });
+  const remaining = Math.max(0, p.maxWaves - currentWave);
   const lines = [
-    `【编排指挥台定时巡检】${missionTitle ? `任务「${missionTitle}」` : ""}自动巡检唤醒：`,
+    `【编排指挥台定时巡检】${missionTitle ? `任务「${missionTitle}」` : ""}自动巡检唤醒（系统累计波次基准：已跑 ${currentWave} / ${p.maxWaves} 波，剩余可派发 ≤ ${remaining} 波）：`,
     "1. 检查当前所有运行中 / 待汇报的子会话状态，识别卡死、失败或已完工未合并的分支。",
     p.verificationCommand.trim()
       ? `2. 对已完成子会话的改动执行验收命令 \`${p.verificationCommand.trim()}\`，确认通过后再合入。`
@@ -1483,9 +1621,11 @@ export function buildWatchdogTaskPrompt(
     lines.push(`3. 严格对照以下验收标准逐项核对：\n${p.acceptanceCriteria.trim()}`);
   }
   lines.push(
-    p.autoLoop
-      ? `4. **循环推进规则（已开启）**：若当前波次已全部闭环、尚未满足结束标志且当前波次未超过上限（最多 ${p.maxWaves} 波），请自动拆解并派发下一波次（单波并行上限 ${p.maxConcurrency} 个${p.useWorktrees ? "，编码任务强制使用 worktree 隔离" : ""}）。`
-      : "4. **自动循环已暂停**：若当前波次已完成，仅汇总验收结果，不要自动派发下一波次，等待人工确认。",
+    remaining <= 0
+      ? `4. **⛔ 已达轮次硬上限（${currentWave}/${p.maxWaves} 波，剩余 0 波）**：严禁再调用 \`delegate_task\` 派发新波次！请收齐当前在跑子任务后汇总交付清单并停止循环。`
+      : p.autoLoop
+        ? `4. **循环推进规则（已开启 · 严格按系统累计波次计数）**：以系统累计波次（已含历史全部子会话批次，基准 ${currentWave}/${p.maxWaves} 波，剩余最多再派发 ${remaining} 波）为准——严禁以你自己的批次号重新从 1 计数。若当前波次已全部闭环、尚未满足结束标志且未触达总上限 ${p.maxWaves} 波，请自动拆解并派发下一波次（单波并行上限 ${p.maxConcurrency} 个${p.useWorktrees ? "，编码任务强制使用 worktree 隔离" : ""}）。`
+        : "4. **自动循环已暂停**：若当前波次已完成，仅汇总验收结果，不要自动派发下一波次，等待人工确认。",
   );
   lines.push(
     p.completionMarker.trim()
@@ -1493,7 +1633,7 @@ export function buildWatchdogTaskPrompt(
       : "5. **结束标志**：全部目标交付且验收通过后，输出 `[MISSION_COMPLETE]` 停止循环并停用本定时巡检任务。",
   );
   lines.push(
-    `6. 在回复末尾更新 \`<!-- T3_MISSION_BOARD {"currentWave":当前波次,"maxWaves":${p.maxWaves},"summary":"最新阶段进度","pendingWaves":[...]} -->\` 以便指挥台实时刷新。`,
+    `6. 在回复末尾更新 \`<!-- T3_MISSION_BOARD {"currentWave":${Math.max(1, currentWave)},"maxWaves":${p.maxWaves},"summary":"最新阶段进度","pendingWaves":[...]} -->\` 以便指挥台实时刷新。`,
   );
   return lines.join("\n\n");
 }
@@ -1504,9 +1644,13 @@ export function buildPolicyUpdatePrompt(
 ): string {
   const { currentWave = 0, missionTitle = "" } = options;
   const p = normalizeMissionPolicy(policy, { currentWave });
+  const remaining = Math.max(0, p.maxWaves - currentWave);
+  if (remaining <= 0) {
+    return buildWaveCapBreakerPrompt(p, { currentWave, missionTitle });
+  }
   const loopText = p.autoLoop
-    ? `**开启自动循环**（当前第 ${currentWave} 波，总波次上限 **${p.maxWaves} 波**，单波最多并行 **${p.maxConcurrency} 个**子会话${p.useWorktrees ? "，编码类强制 Git Worktree 隔离" : ""}；本波收齐并验收通过后自动派发下一波）`
-    : `**关闭自动循环**（当前第 ${currentWave} 波，总波次上限 ${p.maxWaves} 波；请在本波次进行中的子会话汇报汇总完成后**暂停派发下一波**，等待人工确认）`;
+    ? `**开启自动循环**（系统累计已跑 **${currentWave} 波**（含历史全部子会话批次），总上限 **${p.maxWaves} 波**，**从现在起最多还可再派发 ${remaining} 波**，单波最多并行 **${p.maxConcurrency} 个**子会话${p.useWorktrees ? "，编码类强制 Git Worktree 隔离" : ""}；请严格以系统累计波次为准，不得以你自己的内部批次编号另算）`
+    : `**关闭自动循环**（系统累计已跑 **${currentWave} 波**，总上限 ${p.maxWaves} 波；请在本波次进行中的子会话汇报汇总完成后**暂停派发下一波**，等待人工确认）`;
   const verifySection = [
     p.verificationCommand.trim()
       ? `- **自动验收命令**：\`${p.verificationCommand.trim()}\``
@@ -1525,13 +1669,13 @@ export function buildPolicyUpdatePrompt(
     ? `${p.completionMarker.trim()}（满足上述条件后立即停止派发新波次并输出 \`[MISSION_COMPLETE]\`）`
     : "所有目标项交付且验收通过后输出 `[MISSION_COMPLETE]` 并停止循环。";
   const watchdogText = p.enableWatchdog
-    ? `已由指挥台绑定原生定时巡检任务（每 **${p.watchdogMinutes} 分钟**自动巡检本会话），请勿重复创建同类定时任务；当满足结束标志时可将其停用或提醒人工关闭。`
+    ? `已由指挥台绑定原生定时巡检任务（每 **${p.watchdogMinutes} 分钟**自动巡检本会话），请勿重复创建同类定时任务；当满足结束标志或触达 ${p.maxWaves} 波硬上限时系统将自动停用巡检。`
     : "定时巡检任务已关闭，仅按事件驱动（子会话完成唤醒）或人工指令推进。";
 
   return `[T3_MISSION_POLICY_UPDATE]
 【编排指挥台策略更新】${missionTitle ? `（${missionTitle}）` : ""}请从现在起严格按以下最新编排策略执行：
 
-1. **循环与轮次控制**：${loopText}
+1. **循环与轮次硬上限**：${loopText}
 2. **定时巡检配置**：${watchdogText}
 3. **验收标准**：
 ${verifySection || "- 每波收齐汇报后检查代码冲突与核心测试验证，确认无回归后再推进。"}

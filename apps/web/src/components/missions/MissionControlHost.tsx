@@ -35,7 +35,10 @@ import {
   buildPolicyUpdatePrompt,
   buildProgressPingPrompt,
   buildWatchdogTaskPrompt,
+  buildWaveCapBreakerPrompt,
+  countWavesFromProjection,
   discoverMissionSummaries,
+  evaluateWaveCapState,
   extractInlineFileChangeDiff,
   extractLatestCheckpointTurnCount,
   formatDurationMs,
@@ -201,6 +204,93 @@ function ChildProjectionWatcher({
   useEffect(() => {
     if (threadId && proj) onProjection(threadId, proj);
   }, [threadId, proj, onProjection]);
+  return null;
+}
+
+function PolicyWaveBreakerWatcher({
+  missionKey,
+  environmentId,
+  threadId,
+  missionTitle,
+  policy,
+  onTripBreaker,
+  onWaveProgress,
+}: {
+  readonly missionKey: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly missionTitle: string;
+  readonly policy: MissionPolicy;
+  readonly onTripBreaker: (payload: {
+    readonly missionKey: string;
+    readonly environmentId: string;
+    readonly rootThreadId: string;
+    readonly missionTitle: string;
+    readonly policy: MissionPolicy;
+    readonly currentWave: number;
+  }) => Promise<void>;
+  readonly onWaveProgress: (payload: {
+    readonly missionKey: string;
+    readonly environmentId: string;
+    readonly rootThreadId: string;
+    readonly missionTitle: string;
+    readonly policy: MissionPolicy;
+    readonly currentWave: number;
+  }) => Promise<void>;
+}) {
+  const ref = useMemo<ScopedThreadRef | null>(
+    () =>
+      environmentId && threadId
+        ? { environmentId: EnvironmentId.make(environmentId), threadId: ThreadId.make(threadId) }
+        : null,
+    [environmentId, threadId],
+  );
+  const state = useThreadProjection(ref);
+  const proj = (state?.projection ?? null) as unknown as MissionProjectionLike | null;
+  const currentWave = useMemo(() => countWavesFromProjection(proj), [proj]);
+  const lastReportedWaveRef = useRef(-1);
+
+  useEffect(() => {
+    if (!proj || currentWave <= 0) return;
+    const capState = evaluateWaveCapState(policy, currentWave, { hasExplicitPolicy: true });
+    if (capState.shouldTripBreaker) {
+      void onTripBreaker({
+        missionKey,
+        environmentId,
+        rootThreadId: threadId,
+        missionTitle: proj?.thread?.title || missionTitle || "主会话",
+        policy,
+        currentWave,
+      });
+      return;
+    }
+    if (
+      !capState.capReached &&
+      policy.enableWatchdog &&
+      lastReportedWaveRef.current !== currentWave
+    ) {
+      lastReportedWaveRef.current = currentWave;
+      void onWaveProgress({
+        missionKey,
+        environmentId,
+        rootThreadId: threadId,
+        missionTitle: proj?.thread?.title || missionTitle || "主会话",
+        policy,
+        currentWave,
+      });
+    }
+  }, [
+    proj,
+    currentWave,
+    missionKey,
+    environmentId,
+    threadId,
+    missionTitle,
+    policy,
+    onTripBreaker,
+    onWaveProgress,
+  ]);
+
   return null;
 }
 
@@ -709,7 +799,7 @@ function MissionPolicyModal({
 
   const collectDraft = (): MissionPolicy => ({
     autoLoop,
-    maxWaves: Math.max(1, Math.min(30, Number(maxWaves) || 6)),
+    maxWaves: Math.max(1, Math.min(50, Number(maxWaves) || 6)),
     maxConcurrency: Math.max(1, Math.min(8, Number(maxConcurrency) || 3)),
     useWorktrees,
     enableWatchdog,
@@ -718,8 +808,14 @@ function MissionPolicyModal({
     acceptanceCriteria: acceptanceCriteria.trim(),
     completionMarker: completionMarker.trim(),
     scheduledTaskId: boundTask?.id ?? policy.scheduledTaskId ?? null,
+    breakerTrippedForCap: policy.breakerTrippedForCap ?? null,
+    breakerTrippedAt: policy.breakerTrippedAt ?? 0,
     updatedAt: Date.now(),
   });
+
+  const numericMaxWaves = Math.max(1, Math.min(50, Number(maxWaves) || 1));
+  const remainingDraftWaves = Math.max(0, numericMaxWaves - currentWave);
+  const draftCapReached = currentWave >= numericMaxWaves;
 
   const handleAction = async (notifyCoordinator: boolean) => {
     if (savingMode) return;
@@ -787,15 +883,32 @@ function MissionPolicyModal({
           </label>
           <div className="t3m-form-grid">
             <div className="t3m-field">
-              <label>总波次 / 轮次上限（当前已跑 {currentWave} 波）</label>
+              <label>
+                总波次 / 轮次硬上限（累计已跑 {currentWave} 波 · 剩余 {remainingDraftWaves} 波）
+              </label>
               <input
                 type="number"
                 min={1}
-                max={30}
+                max={50}
                 className="t3m-input"
                 value={maxWaves}
                 onChange={(e) => setMaxWaves(Number(e.target.value) || 6)}
               />
+              <div className="t3m-quick-wave-row">
+                <span style={{ fontSize: "11px", color: "var(--muted-foreground)" }}>
+                  快捷设定：
+                </span>
+                {[1, 3, 5].map((delta) => (
+                  <button
+                    key={delta}
+                    type="button"
+                    className="t3m-policy-quick-btn"
+                    onClick={() => setMaxWaves(Math.min(50, currentWave + delta))}
+                  >
+                    再跑 +{delta} 波（共 {Math.min(50, currentWave + delta)}）
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="t3m-field">
               <label>单波最大并行子会话数</label>
@@ -809,6 +922,15 @@ function MissionPolicyModal({
               />
             </div>
           </div>
+          {draftCapReached ? (
+            <div className="t3m-breaker-alert" data-testid="t3-custom-missions-breaker-alert">
+              ⛔ 硬熔断提醒：系统统计本主会话累计已执行 {currentWave} 波（含历史全部子会话批次），已触达你设置的 {numericMaxWaves} 波上限（剩余 0 波）。保存后将强制关闭自动循环、暂停原生定时巡检，并向主会话下达硬停派指令；如需继续推进，请点击上方「再跑 +1/+3/+5 波」调高上限。
+            </div>
+          ) : (
+            <div className="t3m-policy-hint">
+              硬熔断守卫已就绪：当累计波次达到 {numericMaxWaves}/{numericMaxWaves} 时（哪怕指挥台页面关闭），系统会自动停用定时巡检并向主会话发送停派熔断指令。
+            </div>
+          )}
         </div>
 
         <div className="t3m-policy-section">
@@ -975,11 +1097,15 @@ function MissionPolicyModal({
             </button>
             <button
               type="button"
-              className="t3m-btn t3m-btn-primary"
+              className={draftCapReached ? "t3m-btn t3m-btn-danger" : "t3m-btn t3m-btn-primary"}
               disabled={Boolean(savingMode)}
               onClick={() => void handleAction(true)}
             >
-              {savingMode === "apply" ? "正在下发…" : "保存并立即下发给主会话"}
+              {savingMode === "apply"
+                ? "正在下发…"
+                : draftCapReached
+                  ? "⛔ 保存并立即硬熔断停派"
+                  : "保存并立即下发给主会话"}
             </button>
           </div>
         </div>
@@ -1446,24 +1572,37 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
     });
   }, [activeMission, missionFamilyShells, projectionsMap, titlesById, nowTick]);
 
+  const watchedPolicyEnvId = useMemo(() => {
+    if (activeMission?.environmentId) return activeMission.environmentId;
+    for (const key of Object.keys(policiesByKey)) {
+      const idx = key.indexOf(":");
+      if (idx > 0) return key.slice(0, idx);
+    }
+    return null;
+  }, [activeMission?.environmentId, policiesByKey]);
+
   const scheduledTasksAtom = useMemo(
     () =>
-      isOpen && activeMission?.environmentId
+      (isOpen || Object.keys(policiesByKey).length > 0) && watchedPolicyEnvId
         ? serverEnvironment.scheduledTasksLive({
-            environmentId: EnvironmentId.make(activeMission.environmentId),
+            environmentId: EnvironmentId.make(watchedPolicyEnvId),
             input: {},
           })
         : null,
-    [isOpen, activeMission?.environmentId],
+    [isOpen, policiesByKey, watchedPolicyEnvId],
   );
   const scheduledTasksQuery = useEnvironmentQuery(scheduledTasksAtom);
+  const allScheduledTasks = useMemo(
+    () =>
+      Array.isArray(scheduledTasksQuery.data?.tasks)
+        ? (scheduledTasksQuery.data.tasks as ReadonlyArray<MissionBoundScheduledTaskLike>)
+        : [],
+    [scheduledTasksQuery.data?.tasks],
+  );
   const boundScheduledTasks = useMemo(() => {
-    const tasks = scheduledTasksQuery.data?.tasks;
-    if (!Array.isArray(tasks) || !activeMission?.rootThreadId) return [];
-    return (tasks as ReadonlyArray<MissionBoundScheduledTaskLike>).filter(
-      (t) => t && t.threadId === activeMission.rootThreadId,
-    );
-  }, [scheduledTasksQuery.data?.tasks, activeMission?.rootThreadId]);
+    if (!activeMission?.rootThreadId) return [];
+    return allScheduledTasks.filter((t) => t && t.threadId === activeMission.rootThreadId);
+  }, [allScheduledTasks, activeMission?.rootThreadId]);
 
   const activeBoundTask = useMemo(() => {
     if (boundScheduledTasks.length === 0) return null;
@@ -1485,6 +1624,188 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
       boundTask: activeBoundTask,
     });
   }, [activeMission, policiesByKey, graph?.stats.waveCount, graph?.boardPlan?.maxWaves, activeBoundTask]);
+
+  const activeWaveCapState = useMemo(
+    () =>
+      evaluateWaveCapState(activePolicy, graph?.stats.waveCount ?? 0, {
+        hasExplicitPolicy: Boolean(activeMission && policiesByKey[activeMission.key]),
+      }),
+    [activePolicy, graph?.stats.waveCount, activeMission, policiesByKey],
+  );
+
+  const trippedBreakerRef = useRef<Set<string>>(new Set());
+  const syncedWatchdogWaveRef = useRef<Map<string, number>>(new Map());
+  const allScheduledTasksRef = useRef(allScheduledTasks);
+  allScheduledTasksRef.current = allScheduledTasks;
+  const cmdsRef = useRef({
+    startTurnCmd,
+    upsertScheduledTaskCmd,
+    setScheduledTaskEnabledCmd,
+  });
+  cmdsRef.current = { startTurnCmd, upsertScheduledTaskCmd, setScheduledTaskEnabledCmd };
+
+  const handleTripWaveBreaker = useCallback(
+    async ({
+      missionKey,
+      environmentId,
+      rootThreadId,
+      missionTitle,
+      policy,
+      currentWave,
+    }: {
+      readonly missionKey: string;
+      readonly environmentId: string;
+      readonly rootThreadId: string;
+      readonly missionTitle: string;
+      readonly policy: MissionPolicy;
+      readonly currentWave: number;
+    }) => {
+      const guardToken = `${missionKey}#cap:${policy.maxWaves}`;
+      if (trippedBreakerRef.current.has(guardToken)) return;
+      trippedBreakerRef.current.add(guardToken);
+
+      const trippedPolicy: MissionPolicy = {
+        ...policy,
+        autoLoop: false,
+        enableWatchdog: false,
+        breakerTrippedForCap: policy.maxWaves,
+        breakerTrippedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      setPoliciesByKey((prev) => {
+        const updated = { ...prev, [missionKey]: trippedPolicy };
+        writeStoredPolicies(updated);
+        return updated;
+      });
+
+      const envId = EnvironmentId.make(environmentId);
+      const taskIdsToPause = new Set<string>();
+      if (policy.scheduledTaskId) taskIdsToPause.add(policy.scheduledTaskId);
+      for (const t of allScheduledTasksRef.current) {
+        if (t?.id && t.threadId === rootThreadId && t.enabled) {
+          taskIdsToPause.add(t.id);
+        }
+      }
+      if (taskIdsToPause.size > 0) {
+        await Promise.allSettled(
+          [...taskIdsToPause].map((id) =>
+            cmdsRef.current.setScheduledTaskEnabledCmd({
+              environmentId: envId,
+              input: { id: ScheduledTaskId.make(id), enabled: false },
+            }),
+          ),
+        );
+      }
+
+      await cmdsRef.current
+        .startTurnCmd({
+          environmentId: envId,
+          input: {
+            threadId: ThreadId.make(rootThreadId),
+            dispatchMode: "queue",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            message: {
+              messageId: newMessageId(),
+              role: "user",
+              text: buildWaveCapBreakerPrompt(trippedPolicy, { currentWave, missionTitle }),
+              attachments: [],
+            },
+          },
+        })
+        .catch(() => null);
+
+      flashBanner(
+        `⛔ 已触发轮次硬熔断（${currentWave}/${policy.maxWaves} 波）：已自动暂停定时巡检并通知主会话严禁再派发新波次`,
+      );
+    },
+    [],
+  );
+
+  const handleSyncWatchdogWave = useCallback(
+    async ({
+      missionKey,
+      environmentId,
+      rootThreadId,
+      missionTitle,
+      policy,
+      currentWave,
+    }: {
+      readonly missionKey: string;
+      readonly environmentId: string;
+      readonly rootThreadId: string;
+      readonly missionTitle: string;
+      readonly policy: MissionPolicy;
+      readonly currentWave: number;
+    }) => {
+      if (!policy.enableWatchdog) return;
+      if (syncedWatchdogWaveRef.current.get(missionKey) === currentWave) return;
+      const boundTask = allScheduledTasksRef.current.find(
+        (t) => t && t.threadId === rootThreadId && t.enabled,
+      );
+      if (!boundTask?.id || !boundTask.projectId || !boundTask.modelSelection) return;
+      syncedWatchdogWaveRef.current.set(missionKey, currentWave);
+
+      await cmdsRef.current
+        .upsertScheduledTaskCmd({
+          environmentId: EnvironmentId.make(environmentId),
+          input: {
+            id: ScheduledTaskId.make(boundTask.id),
+            requireExisting: true,
+            title: boundTask.title || `[编排巡检] ${missionTitle.slice(0, 34)}`,
+            prompt: buildWatchdogTaskPrompt(policy, { missionTitle, currentWave }),
+            enabled: true,
+            schedule: {
+              type: "interval",
+              everyMs: Math.max(1, policy.watchdogMinutes) * 60_000,
+            },
+            projectId: ProjectId.make(boundTask.projectId),
+            threadId: ThreadId.make(rootThreadId),
+            workspaceStrategy: (boundTask.workspaceStrategy as { type: "root" } | undefined) ?? {
+              type: "root",
+            },
+            modelSelection: boundTask.modelSelection as ModelSelection,
+            runtimeMode: ((boundTask.runtimeMode as RuntimeMode | null) ??
+              "full-access") as RuntimeMode,
+            interactionMode: ((boundTask.interactionMode as ProviderInteractionMode | null) ??
+              "default") as ProviderInteractionMode,
+            creationSource: "web",
+          },
+        })
+        .catch(() => null);
+    },
+    [],
+  );
+
+  const monitoredPolicyEntries = useMemo(() => {
+    const entries: Array<{
+      readonly key: string;
+      readonly environmentId: string;
+      readonly threadId: string;
+      readonly missionTitle: string;
+      readonly policy: MissionPolicy;
+    }> = [];
+    for (const [key, rawPol] of Object.entries(policiesByKey)) {
+      if (!rawPol || typeof rawPol !== "object") continue;
+      const sep = key.indexOf(":");
+      if (sep <= 0) continue;
+      const envId = key.slice(0, sep);
+      const tid = key.slice(sep + 1);
+      if (!envId || !tid) continue;
+      const norm = normalizeMissionPolicy(rawPol);
+      const alreadyTripped = norm.breakerTrippedForCap === norm.maxWaves;
+      if (alreadyTripped && !norm.enableWatchdog) continue;
+      const matched = missions.find((m) => m.key === key);
+      entries.push({
+        key,
+        environmentId: envId,
+        threadId: tid,
+        missionTitle: matched?.title || "主会话",
+        policy: norm,
+      });
+    }
+    return entries.slice(0, 12);
+  }, [policiesByKey, missions]);
 
   useEffect(() => {
     if (!activeMission) return;
@@ -1648,6 +1969,8 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
     if (!activeMission || !graph) return;
     const envStr = activeMission.environmentId;
     const rootStr = activeMission.rootThreadId;
+    const currentWave = graph.stats.waveCount;
+    const capReachedNow = currentWave >= draftPolicy.maxWaves;
     const rootShell =
       missionFamilyShells.find((s) => s.id === rootStr) ??
       rootProjection?.thread ??
@@ -1656,10 +1979,30 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
     const projectIdStr = activeMission.projectId ?? rootShell?.projectId ?? null;
     const missionTitle = graph.rootNode.title || activeMission.title || "主会话";
 
-    let savedTaskId = activeBoundTask?.id ?? draftPolicy.scheduledTaskId ?? null;
+    const effectivePolicy: MissionPolicy = capReachedNow
+      ? {
+          ...draftPolicy,
+          autoLoop: false,
+          enableWatchdog: false,
+          breakerTrippedForCap: draftPolicy.maxWaves,
+          breakerTrippedAt: Date.now(),
+        }
+      : {
+          ...draftPolicy,
+          breakerTrippedForCap: null,
+          breakerTrippedAt: 0,
+        };
+
+    if (!capReachedNow) {
+      trippedBreakerRef.current.delete(`${activeMission.key}#cap:${effectivePolicy.maxWaves}`);
+    } else {
+      trippedBreakerRef.current.add(`${activeMission.key}#cap:${effectivePolicy.maxWaves}`);
+    }
+
+    let savedTaskId = activeBoundTask?.id ?? effectivePolicy.scheduledTaskId ?? null;
     let taskNote = "";
 
-    if (envStr && draftPolicy.enableWatchdog) {
+    if (envStr && effectivePolicy.enableWatchdog && !capReachedNow) {
       const envId = EnvironmentId.make(envStr);
       const rawSel = (rootShell?.modelSelection ?? activeBoundTask?.modelSelection ?? null) as {
         readonly instanceId?: string;
@@ -1688,11 +2031,11 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
               ? { id: ScheduledTaskId.make(activeBoundTask.id), requireExisting: true }
               : {}),
             title: activeBoundTask?.title || `[编排巡检] ${missionTitle.slice(0, 34)}`,
-            prompt: buildWatchdogTaskPrompt(draftPolicy, { missionTitle }),
+            prompt: buildWatchdogTaskPrompt(effectivePolicy, { missionTitle, currentWave }),
             enabled: true,
             schedule: {
               type: "interval",
-              everyMs: Math.max(1, draftPolicy.watchdogMinutes) * 60_000,
+              everyMs: Math.max(1, effectivePolicy.watchdogMinutes) * 60_000,
             },
             projectId: ProjectId.make(projectIdStr),
             threadId: ThreadId.make(rootStr),
@@ -1707,25 +2050,34 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
         });
         if (taskRes?._tag === "Success" && taskRes.value?.task?.id) {
           savedTaskId = taskRes.value.task.id;
-          taskNote = `，已同步原生定时巡检（每 ${draftPolicy.watchdogMinutes} 分钟）`;
+          syncedWatchdogWaveRef.current.set(activeMission.key, currentWave);
+          taskNote = `，已同步原生定时巡检（每 ${effectivePolicy.watchdogMinutes} 分钟）`;
         } else if (taskRes?._tag !== "Failure") {
-          taskNote = `，已同步原生定时巡检（每 ${draftPolicy.watchdogMinutes} 分钟）`;
+          syncedWatchdogWaveRef.current.set(activeMission.key, currentWave);
+          taskNote = `，已同步原生定时巡检（每 ${effectivePolicy.watchdogMinutes} 分钟）`;
         } else {
           taskNote = "（原生定时任务写入失败，已保留本地策略）";
         }
       } else {
         taskNote = "（当前主会话缺少模型或项目信息，未能创建原生定时任务）";
       }
-    } else if (envStr && !draftPolicy.enableWatchdog && activeBoundTask?.enabled) {
-      await setScheduledTaskEnabledCmd({
-        environmentId: EnvironmentId.make(envStr),
-        input: { id: ScheduledTaskId.make(activeBoundTask.id), enabled: false },
-      });
-      taskNote = "，已暂停原生定时巡检";
+    } else if (envStr && (!effectivePolicy.enableWatchdog || capReachedNow)) {
+      const enabledTasks = boundScheduledTasks.filter((t) => t?.id && t.enabled);
+      if (enabledTasks.length > 0) {
+        await Promise.allSettled(
+          enabledTasks.map((t) =>
+            setScheduledTaskEnabledCmd({
+              environmentId: EnvironmentId.make(envStr),
+              input: { id: ScheduledTaskId.make(t.id), enabled: false },
+            }),
+          ),
+        );
+        taskNote = capReachedNow ? "，已自动暂停原生定时巡检（硬熔断）" : "，已暂停原生定时巡检";
+      }
     }
 
     const finalPolicy: MissionPolicy = {
-      ...draftPolicy,
+      ...effectivePolicy,
       scheduledTaskId: savedTaskId,
       updatedAt: Date.now(),
     };
@@ -1735,7 +2087,7 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
       return updated;
     });
 
-    if (notifyCoordinator && envStr && rootStr) {
+    if ((notifyCoordinator || capReachedNow) && envStr && rootStr) {
       await startTurnCmd({
         environmentId: EnvironmentId.make(envStr),
         input: {
@@ -1746,15 +2098,18 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
           message: {
             messageId: newMessageId(),
             role: "user",
-            text: buildPolicyUpdatePrompt(finalPolicy, {
-              currentWave: graph.stats.waveCount,
-              missionTitle,
-            }),
+            text: capReachedNow
+              ? buildWaveCapBreakerPrompt(finalPolicy, { currentWave, missionTitle })
+              : buildPolicyUpdatePrompt(finalPolicy, { currentWave, missionTitle }),
             attachments: [],
           },
         },
       });
-      flashBanner(`编排策略已保存并立即下发给主会话${taskNote}`);
+      flashBanner(
+        capReachedNow
+          ? `⛔ 已触达轮次硬上限（${currentWave}/${finalPolicy.maxWaves} 波）：已强制关闭循环并通知主会话停止派发${taskNote}`
+          : `编排策略已保存并立即下发给主会话${taskNote}`,
+      );
     } else {
       flashBanner(`编排策略已保存${taskNote}`);
     }
@@ -2373,23 +2728,32 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
                         <button
                           type="button"
                           className="t3m-policy-chip"
-                          data-tone={activePolicy.autoLoop ? "on" : "warn"}
+                          data-tone={
+                            activeWaveCapState.capReached
+                              ? "danger"
+                              : activePolicy.autoLoop
+                                ? "on"
+                                : "warn"
+                          }
                           onClick={() => setShowPolicyModal(true)}
                           title="点击修改循环策略"
                         >
-                          {activePolicy.autoLoop ? "↻ 自动循环：开启" : "⏸ 自动循环：已暂停"}
+                          {activeWaveCapState.capReached
+                            ? "⛔ 已达轮次硬上限（停派）"
+                            : activePolicy.autoLoop
+                              ? "↻ 自动循环：开启"
+                              : "⏸ 自动循环：已暂停"}
                         </button>
                         <button
                           type="button"
                           className="t3m-policy-chip"
-                          data-tone={
-                            graph.stats.waveCount >= activePolicy.maxWaves ? "warn" : "info"
-                          }
+                          data-tone={activeWaveCapState.capReached ? "danger" : "info"}
                           onClick={() => setShowPolicyModal(true)}
                           title="点击修改波次上限与并行数"
                         >
-                          轮次：{graph.stats.waveCount} / {activePolicy.maxWaves} 波 · 并行 ≤
-                          {activePolicy.maxConcurrency}
+                          {activeWaveCapState.capReached
+                            ? `轮次：${graph.stats.waveCount} / ${activePolicy.maxWaves} 波（剩余 0）`
+                            : `轮次：${graph.stats.waveCount} / ${activePolicy.maxWaves} 波（剩 ${activeWaveCapState.remainingWaves}）· 并行 ≤${activePolicy.maxConcurrency}`}
                         </button>
                         <button
                           type="button"
@@ -2766,6 +3130,18 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
 
   return (
     <>
+      {monitoredPolicyEntries.map((entry) => (
+        <PolicyWaveBreakerWatcher
+          key={entry.key}
+          missionKey={entry.key}
+          environmentId={entry.environmentId}
+          threadId={entry.threadId}
+          missionTitle={entry.missionTitle}
+          policy={entry.policy}
+          onTripBreaker={handleTripWaveBreaker}
+          onWaveProgress={handleSyncWatchdogWave}
+        />
+      ))}
       {sidebarPortal}
       {pillPortal}
       {workspacePortal}
