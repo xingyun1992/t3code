@@ -1373,40 +1373,232 @@ function assignWavesToChildren(
   }
 }
 
+export interface MissionPolicy {
+  readonly autoLoop: boolean;
+  readonly maxWaves: number;
+  readonly maxConcurrency: number;
+  readonly useWorktrees: boolean;
+  readonly enableWatchdog: boolean;
+  readonly watchdogMinutes: number;
+  readonly verificationCommand: string;
+  readonly acceptanceCriteria: string;
+  readonly completionMarker: string;
+  readonly scheduledTaskId: string | null;
+  readonly updatedAt: number;
+}
+
+export interface MissionBoundScheduledTaskLike {
+  readonly id: string;
+  readonly title?: string | null;
+  readonly enabled: boolean;
+  readonly threadId?: string | null;
+  readonly schedule?: { readonly type?: string; readonly everyMs?: number } | null;
+  readonly nextRunAt?: string | null;
+  readonly lastRunStatus?: string | null;
+  readonly runCount?: number | null;
+  readonly modelSelection?: unknown;
+  readonly runtimeMode?: string | null;
+  readonly interactionMode?: string | null;
+}
+
+export const DEFAULT_MISSION_POLICY: MissionPolicy = Object.freeze({
+  autoLoop: true,
+  maxWaves: 6,
+  maxConcurrency: 3,
+  useWorktrees: true,
+  enableWatchdog: false,
+  watchdogMinutes: 10,
+  verificationCommand: "",
+  acceptanceCriteria: "",
+  completionMarker: "",
+  scheduledTaskId: null,
+  updatedAt: 0,
+});
+
+export function normalizeMissionPolicy(
+  raw: Partial<MissionPolicy> | null | undefined = null,
+  options: {
+    readonly currentWave?: number;
+    readonly boundTask?: MissionBoundScheduledTaskLike | null;
+  } = {},
+): MissionPolicy {
+  const { currentWave = 0, boundTask = null } = options;
+  const src = raw && typeof raw === "object" ? raw : {};
+  const minSuggestedMax = Math.max(5, (Number(currentWave) || 0) + 2);
+  const rawMax = Number(src.maxWaves);
+  const maxWaves =
+    Number.isFinite(rawMax) && rawMax >= 1 ? Math.min(30, Math.round(rawMax)) : minSuggestedMax;
+
+  const rawConc = Number(src.maxConcurrency);
+  const maxConcurrency =
+    Number.isFinite(rawConc) && rawConc >= 1 ? Math.min(8, Math.round(rawConc)) : 3;
+
+  const taskEveryMs =
+    boundTask?.schedule?.type === "interval" &&
+    typeof boundTask.schedule.everyMs === "number" &&
+    Number.isFinite(boundTask.schedule.everyMs)
+      ? boundTask.schedule.everyMs
+      : null;
+  const derivedMinutes = taskEveryMs ? Math.max(1, Math.round(taskEveryMs / 60_000)) : null;
+  const rawMins = Number(src.watchdogMinutes);
+  const watchdogMinutes =
+    derivedMinutes ??
+    (Number.isFinite(rawMins) && rawMins >= 1 ? Math.min(180, Math.round(rawMins)) : 10);
+
+  return {
+    autoLoop: typeof src.autoLoop === "boolean" ? src.autoLoop : true,
+    maxWaves,
+    maxConcurrency,
+    useWorktrees: typeof src.useWorktrees === "boolean" ? src.useWorktrees : true,
+    enableWatchdog:
+      typeof src.enableWatchdog === "boolean"
+        ? src.enableWatchdog
+        : Boolean(boundTask?.enabled),
+    watchdogMinutes,
+    verificationCommand:
+      typeof src.verificationCommand === "string" ? src.verificationCommand : "",
+    acceptanceCriteria:
+      typeof src.acceptanceCriteria === "string" ? src.acceptanceCriteria : "",
+    completionMarker: typeof src.completionMarker === "string" ? src.completionMarker : "",
+    scheduledTaskId:
+      boundTask?.id ?? (typeof src.scheduledTaskId === "string" ? src.scheduledTaskId : null),
+    updatedAt: typeof src.updatedAt === "number" ? src.updatedAt : 0,
+  };
+}
+
+export function buildWatchdogTaskPrompt(
+  policy: Partial<MissionPolicy>,
+  options: { readonly missionTitle?: string } = {},
+): string {
+  const { missionTitle = "" } = options;
+  const p = normalizeMissionPolicy(policy);
+  const lines = [
+    `【编排指挥台定时巡检】${missionTitle ? `任务「${missionTitle}」` : ""}自动巡检唤醒：`,
+    "1. 检查当前所有运行中 / 待汇报的子会话状态，识别卡死、失败或已完工未合并的分支。",
+    p.verificationCommand.trim()
+      ? `2. 对已完成子会话的改动执行验收命令 \`${p.verificationCommand.trim()}\`，确认通过后再合入。`
+      : "2. 复核已完成子会话的改动与测试验证结果，确保无回归。",
+  ];
+  if (p.acceptanceCriteria.trim()) {
+    lines.push(`3. 严格对照以下验收标准逐项核对：\n${p.acceptanceCriteria.trim()}`);
+  }
+  lines.push(
+    p.autoLoop
+      ? `4. **循环推进规则（已开启）**：若当前波次已全部闭环、尚未满足结束标志且当前波次未超过上限（最多 ${p.maxWaves} 波），请自动拆解并派发下一波次（单波并行上限 ${p.maxConcurrency} 个${p.useWorktrees ? "，编码任务强制使用 worktree 隔离" : ""}）。`
+      : "4. **自动循环已暂停**：若当前波次已完成，仅汇总验收结果，不要自动派发下一波次，等待人工确认。",
+  );
+  lines.push(
+    p.completionMarker.trim()
+      ? `5. **结束标志**：${p.completionMarker.trim()}。满足后请输出 \`[MISSION_COMPLETE]\` 并停止继续派发，同时停用或删除本定时巡检任务。`
+      : "5. **结束标志**：全部目标交付且验收通过后，输出 `[MISSION_COMPLETE]` 停止循环并停用本定时巡检任务。",
+  );
+  lines.push(
+    `6. 在回复末尾更新 \`<!-- T3_MISSION_BOARD {"currentWave":当前波次,"maxWaves":${p.maxWaves},"summary":"最新阶段进度","pendingWaves":[...]} -->\` 以便指挥台实时刷新。`,
+  );
+  return lines.join("\n\n");
+}
+
+export function buildPolicyUpdatePrompt(
+  policy: Partial<MissionPolicy>,
+  options: { readonly currentWave?: number; readonly missionTitle?: string } = {},
+): string {
+  const { currentWave = 0, missionTitle = "" } = options;
+  const p = normalizeMissionPolicy(policy, { currentWave });
+  const loopText = p.autoLoop
+    ? `**开启自动循环**（当前第 ${currentWave} 波，总波次上限 **${p.maxWaves} 波**，单波最多并行 **${p.maxConcurrency} 个**子会话${p.useWorktrees ? "，编码类强制 Git Worktree 隔离" : ""}；本波收齐并验收通过后自动派发下一波）`
+    : `**关闭自动循环**（当前第 ${currentWave} 波，总波次上限 ${p.maxWaves} 波；请在本波次进行中的子会话汇报汇总完成后**暂停派发下一波**，等待人工确认）`;
+  const verifySection = [
+    p.verificationCommand.trim()
+      ? `- **自动验收命令**：\`${p.verificationCommand.trim()}\``
+      : null,
+    p.acceptanceCriteria.trim()
+      ? `- **验收标准**：\n${p.acceptanceCriteria
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => `  - ${l.trim()}`)
+          .join("\n")}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const completionText = p.completionMarker.trim()
+    ? `${p.completionMarker.trim()}（满足上述条件后立即停止派发新波次并输出 \`[MISSION_COMPLETE]\`）`
+    : "所有目标项交付且验收通过后输出 `[MISSION_COMPLETE]` 并停止循环。";
+  const watchdogText = p.enableWatchdog
+    ? `已由指挥台绑定原生定时巡检任务（每 **${p.watchdogMinutes} 分钟**自动巡检本会话），请勿重复创建同类定时任务；当满足结束标志时可将其停用或提醒人工关闭。`
+    : "定时巡检任务已关闭，仅按事件驱动（子会话完成唤醒）或人工指令推进。";
+
+  return `[T3_MISSION_POLICY_UPDATE]
+【编排指挥台策略更新】${missionTitle ? `（${missionTitle}）` : ""}请从现在起严格按以下最新编排策略执行：
+
+1. **循环与轮次控制**：${loopText}
+2. **定时巡检配置**：${watchdogText}
+3. **验收标准**：
+${verifySection || "- 每波收齐汇报后检查代码冲突与核心测试验证，确认无回归后再推进。"}
+4. **结束标志 / 终止条件**：
+   - ${completionText}
+5. **进度同步**：请在每次汇总或派发时在回复末尾附带 \`<!-- T3_MISSION_BOARD {"currentWave":${Math.max(1, currentWave)},"maxWaves":${p.maxWaves},"summary":"当前进展简述","pendingWaves":[...]} -->\`。
+
+请简短确认已收到上述最新策略（如当前有运行中的子会话，继续正常监控不要中断它们）。`;
+}
+
 export function buildCoordinatorPrompt({
   goal,
   maxWaves = 5,
+  maxConcurrency = 3,
+  autoLoop = true,
   useWorktrees = true,
   enableWatchdog = true,
   watchdogMinutes = 10,
   verificationCommand = "",
+  acceptanceCriteria = "",
+  completionMarker = "",
 }: {
   readonly goal: string;
   readonly maxWaves?: number;
+  readonly maxConcurrency?: number;
+  readonly autoLoop?: boolean;
   readonly useWorktrees?: boolean;
   readonly enableWatchdog?: boolean;
   readonly watchdogMinutes?: number;
   readonly verificationCommand?: string;
+  readonly acceptanceCriteria?: string;
+  readonly completionMarker?: string;
 }): string {
   const cleanGoal = String(goal ?? "").trim();
+  const safeMaxWaves = Math.max(1, Math.min(30, Number(maxWaves) || 5));
+  const safeConcurrency = Math.max(1, Math.min(8, Number(maxConcurrency) || 3));
   const isolationRule = useWorktrees
     ? '编码或改文件的子会话统一传入 `isolation: "worktree"`，保证各子会话在独立 Git Worktree 分支并行推进、互不踩代码；只读调研/审查可用 `isolation: "shared"`。'
     : '只读调研可用共享目录；若多个子会话会修改重叠文件，请使用 `isolation: "worktree"` 隔离。';
   const verifyLine = verificationCommand.trim()
     ? `- 集成验收命令：每波合并或收尾前执行 \`${verificationCommand.trim()}\` 验证通过后再解锁下一波。`
     : "- 集成验收：每波收到子会话汇报后，检查改动冲突并运行项目现有的类型检查或单元测试，确认健康后再推进下一波。";
+  const acceptanceLine = acceptanceCriteria.trim()
+    ? `- 验收标准：\n${acceptanceCriteria
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => `  - ${l.trim()}`)
+        .join("\n")}`
+    : "";
+  const completionLine = completionMarker.trim()
+    ? `- **结束标志与终止条件**：${completionMarker.trim()}。一旦全部满足，立即停止派发新波次，输出 \`[MISSION_COMPLETE]\` 并整理最终交付清单。`
+    : "- **结束标志**：全部目标交付且验收通过后，输出 `[MISSION_COMPLETE]` 并整理最终交付清单。";
+  const loopRule = autoLoop
+    ? `- **自动循环推进（已开启）**：每次当前波次全部收齐并验收通过后，若未满足结束标志且当前波次 < ${safeMaxWaves}，**自动拆解并派发下一波次（单波最多并行 ${safeConcurrency} 个子会话）**。`
+    : `- **单轮审批模式（自动循环已关闭）**：完成本波次汇总验收后**暂停派发下一波**，整理阶段成果与建议方案等待人工确认后再继续。`;
   const watchdogBlock = enableWatchdog
-    ? `4. **自动巡检看门狗（可选兜底）**：首轮并发派发后，可调用一次 \`schedule_task\`（\`bindToCurrentThread: true\`, \`schedule: { type: "interval", everyMs: ${Math.max(1, Number(watchdogMinutes) || 10) * 60_000} }\`）用于异常卡死巡检；**一旦全部任务闭环完成，务必调用 \`delete_scheduled_task\` 清理该定时任务**。`
+    ? `4. **定时巡检看门狗**：已为本主会话配置每 ${Math.max(1, Number(watchdogMinutes) || 10)} 分钟一次的巡检兜底；一旦满足结束标志输出 \`[MISSION_COMPLETE]\`，请确认无需继续循环（必要时调用 \`delete_scheduled_task\` 清理本会话关联的定时巡检任务）。`
     : "4. **事件驱动唤醒**：依赖 `delegate_task` 完成或阻塞时的自动唤醒推进循环，无需额外创建定时任务。";
 
   return `# 大任务目标
 ${cleanGoal}
 
 [T3_AUTO_COORDINATOR_PROTOCOL]
-你将作为本次大任务的 **主会话总控架构师（Coordinator）**，采用「拆解波次 → 并发派发子会话 → 接收汇报验收 → 循环推进下一波」的全自动编排模式，直到目标全部高质量交付：
+你将作为本次大任务的 **主会话总控架构师（Coordinator）**，采用「拆解波次 → 并发派发子会话 → 接收汇报验收 → 推进闭环」的编排模式，直到目标高质量交付：
 
 1. **职责边界（保持主上下文干净）**：
-   - 你负责全局架构设计、将大任务拆解为无冲突的波次（Wave 1, Wave 2, ... 最多不超过 ${maxWaves} 波）、派发 \`delegate_task\`、审阅子会话汇报、执行分支合并与集成验收。
+   - 你负责全局架构设计、将大任务拆解为无冲突的波次（Wave 1, Wave 2, ... 最多不超过 ${safeMaxWaves} 波，单波并行上限 ${safeConcurrency} 个子会话）、派发 \`delegate_task\`、审阅子会话汇报、执行分支合并与集成验收。
    - 具体模块阅读、编码实现、测试编写全部通过 \`delegate_task(mode: "async")\` 并发交给多个子会话并行完成，不要在主会话里亲自修改大量业务文件。
    - 首次调用 \`delegate_task\` 前按规范先调用一次 \`orchestrator_capabilities\`。
 
@@ -1416,16 +1608,18 @@ ${cleanGoal}
      \`【完成摘要】 / 【改动文件与分支】 / 【验证结果】 / 【风险或需主会话拍板项】\`。
    - 同一波次内互不依赖的多个子任务请在同一轮并发调用多个 \`delegate_task(mode: "async")\`，派发完后结束你当前轮次，等待子会话自动唤醒汇报。
 
-3. **闭环推进与熔断规则**：
+3. **闭环推进、验收标准与结束标志**：
+   ${loopRule}
    ${verifyLine}
-   - 每次被子会话汇报唤醒后：评估进度 → 若同波次还有未完子会话则简要记录并继续等待；若当前波次已收齐，则合并验收并**立即自动派发下一波次子会话**。
-   - 单个子任务失败重试不超过 2 次；若超过 ${maxWaves} 波仍未收敛或遇到重大产品歧义，暂停派发并向我清晰列出待拍板选项。
+   ${acceptanceLine}
+   ${completionLine}
+   - 单个子任务失败重试不超过 2 次；若达到 ${safeMaxWaves} 波上限仍未收敛或遇到重大产品歧义，暂停派发并向我清晰列出待拍板选项。
    ${watchdogBlock}
 
 5. **编排大盘状态同步（每次派发或汇总时在回复末尾附带最新 JSON 注释块，供编排指挥台渲染后续预备队列）**：
 \`\`\`markdown
 <!-- T3_MISSION_BOARD
-{"currentWave":1,"maxWaves":${maxWaves},"summary":"当前波次目标简述","pendingWaves":[{"wave":2,"title":"下一阶段名称","tasks":["待解锁子任务A","待解锁子任务B"]}]}
+{"currentWave":1,"maxWaves":${safeMaxWaves},"summary":"当前波次目标简述","pendingWaves":[{"wave":2,"title":"下一阶段名称","tasks":["待解锁子任务A","待解锁子任务B"]}]}
 -->
 \`\`\`
 

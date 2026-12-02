@@ -6,7 +6,11 @@ import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
+  type ModelSelection,
+  type ProviderInteractionMode,
+  type RuntimeMode,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -17,8 +21,9 @@ import type { AppRouter } from "../../router";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { useProjects, useThreadProjection, useThreadShells } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
+import { useEnvironmentQuery } from "../../state/query";
 import { reviewEnvironment } from "../../state/review";
-import { primaryServerProvidersAtom } from "../../state/server";
+import { primaryServerProvidersAtom, serverEnvironment } from "../../state/server";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
@@ -27,7 +32,9 @@ import {
   buildMissionGraph,
   buildNodeLineage,
   buildPauseLoopPrompt,
+  buildPolicyUpdatePrompt,
   buildProgressPingPrompt,
+  buildWatchdogTaskPrompt,
   discoverMissionSummaries,
   extractInlineFileChangeDiff,
   extractLatestCheckpointTurnCount,
@@ -35,14 +42,42 @@ import {
   formatReviewDiffPreview,
   formatShortTime,
   isNodeActive,
+  normalizeMissionPolicy,
   parseIsoMs,
   splitReadableBlocks,
+  type MissionBoundScheduledTaskLike,
   type MissionGraph,
   type MissionNode,
+  type MissionPolicy,
   type MissionProjectionLike,
   type MissionShellLike,
   type MissionSummary,
 } from "./missionLogic";
+
+const POLICY_STORAGE_KEY = "t3-custom-mission-policies:v1";
+
+function readStoredPolicies(): Record<string, Partial<MissionPolicy>> {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(POLICY_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object"
+      ? (parsed as Record<string, Partial<MissionPolicy>>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredPolicies(mapObj: Record<string, Partial<MissionPolicy>>): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    window.localStorage.setItem(POLICY_STORAGE_KEY, JSON.stringify(mapObj));
+  } catch {
+    // Ignore storage quota / private mode failures.
+  }
+}
 
 const COMMAND_OPTS = { reportFailure: false, reportDefect: false } as const;
 const QUERY_OPTS = { reportFailure: false, reportDefect: false, refresh: true } as const;
@@ -636,6 +671,323 @@ function NewMissionModal({
   );
 }
 
+function MissionPolicyModal({
+  missionTitle,
+  currentWave,
+  policy,
+  boundTask,
+  onClose,
+  onSave,
+  onRunTaskNow,
+  onToggleTask,
+  onDeleteTask,
+}: {
+  readonly missionTitle: string;
+  readonly currentWave: number;
+  readonly policy: MissionPolicy;
+  readonly boundTask: MissionBoundScheduledTaskLike | null;
+  readonly onClose: () => void;
+  readonly onSave: (
+    draft: MissionPolicy,
+    options: { readonly notifyCoordinator: boolean },
+  ) => Promise<void>;
+  readonly onRunTaskNow: (task: MissionBoundScheduledTaskLike) => Promise<void>;
+  readonly onToggleTask: (task: MissionBoundScheduledTaskLike, enabled: boolean) => Promise<void>;
+  readonly onDeleteTask: (task: MissionBoundScheduledTaskLike) => Promise<void>;
+}) {
+  const [autoLoop, setAutoLoop] = useState(Boolean(policy.autoLoop));
+  const [maxWaves, setMaxWaves] = useState(policy.maxWaves);
+  const [maxConcurrency, setMaxConcurrency] = useState(policy.maxConcurrency);
+  const [useWorktrees, setUseWorktrees] = useState(Boolean(policy.useWorktrees));
+  const [enableWatchdog, setEnableWatchdog] = useState(Boolean(policy.enableWatchdog));
+  const [watchdogMinutes, setWatchdogMinutes] = useState(policy.watchdogMinutes);
+  const [verificationCommand, setVerificationCommand] = useState(policy.verificationCommand || "");
+  const [acceptanceCriteria, setAcceptanceCriteria] = useState(policy.acceptanceCriteria || "");
+  const [completionMarker, setCompletionMarker] = useState(policy.completionMarker || "");
+  const [savingMode, setSavingMode] = useState<null | "save" | "apply">(null);
+  const [taskBusy, setTaskBusy] = useState(false);
+
+  const collectDraft = (): MissionPolicy => ({
+    autoLoop,
+    maxWaves: Math.max(1, Math.min(30, Number(maxWaves) || 6)),
+    maxConcurrency: Math.max(1, Math.min(8, Number(maxConcurrency) || 3)),
+    useWorktrees,
+    enableWatchdog,
+    watchdogMinutes: Math.max(1, Math.min(180, Number(watchdogMinutes) || 10)),
+    verificationCommand: verificationCommand.trim(),
+    acceptanceCriteria: acceptanceCriteria.trim(),
+    completionMarker: completionMarker.trim(),
+    scheduledTaskId: boundTask?.id ?? policy.scheduledTaskId ?? null,
+    updatedAt: Date.now(),
+  });
+
+  const handleAction = async (notifyCoordinator: boolean) => {
+    if (savingMode) return;
+    setSavingMode(notifyCoordinator ? "apply" : "save");
+    try {
+      await onSave(collectDraft(), { notifyCoordinator });
+      onClose();
+    } finally {
+      setSavingMode(null);
+    }
+  };
+
+  const nextRunLabel = boundTask?.nextRunAt
+    ? formatShortTime(parseIsoMs(boundTask.nextRunAt))
+    : null;
+
+  return (
+    <div className="t3m-modal-backdrop" onClick={onClose}>
+      <div
+        className="t3m-modal t3m-modal-wide"
+        data-testid="t3-custom-missions-policy-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: "10px",
+          }}
+        >
+          <div>
+            <h3 style={{ margin: 0, fontSize: "16px", fontWeight: 650 }}>编排策略与定时巡检配置</h3>
+            <div className="t3m-policy-hint" style={{ marginTop: "3px" }}>
+              作用于当前主会话：{missionTitle}（当前已执行 {currentWave} 波次）
+            </div>
+          </div>
+          <button type="button" className="t3m-btn t3m-btn-ghost" onClick={onClose}>
+            关闭
+          </button>
+        </div>
+
+        <div className="t3m-policy-section">
+          <div className="t3m-policy-section-title">
+            <span>1. 循环模式与轮次上限</span>
+            <span className="t3m-pill" data-status={autoLoop ? "running" : "idle"}>
+              {autoLoop ? "自动循环已开启" : "单轮后暂停确认"}
+            </span>
+          </div>
+          <label className="t3m-checkbox-row">
+            <input
+              type="checkbox"
+              checked={autoLoop}
+              onChange={(e) => setAutoLoop(e.target.checked)}
+            />
+            开启自动循环推进（每波次子会话全部汇报并验收通过后，自动拆解派发下一波）
+          </label>
+          <label className="t3m-checkbox-row">
+            <input
+              type="checkbox"
+              checked={useWorktrees}
+              onChange={(e) => setUseWorktrees(e.target.checked)}
+            />
+            编码类子会话强制启用 Git Worktree 独立分支隔离（防止并行改代码冲突）
+          </label>
+          <div className="t3m-form-grid">
+            <div className="t3m-field">
+              <label>总波次 / 轮次上限（当前已跑 {currentWave} 波）</label>
+              <input
+                type="number"
+                min={1}
+                max={30}
+                className="t3m-input"
+                value={maxWaves}
+                onChange={(e) => setMaxWaves(Number(e.target.value) || 6)}
+              />
+            </div>
+            <div className="t3m-field">
+              <label>单波最大并行子会话数</label>
+              <input
+                type="number"
+                min={1}
+                max={8}
+                className="t3m-input"
+                value={maxConcurrency}
+                onChange={(e) => setMaxConcurrency(Number(e.target.value) || 3)}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="t3m-policy-section">
+          <div className="t3m-policy-section-title">
+            <span>2. 原生定时巡检任务（T3 Scheduled Task）</span>
+            {boundTask ? (
+              <span className="t3m-pill" data-status={boundTask.enabled ? "completed" : "stopped"}>
+                {boundTask.enabled ? "服务端运行中" : "已暂停"}
+              </span>
+            ) : (
+              <span style={{ fontSize: "11px", color: "var(--muted-foreground)" }}>
+                尚未绑定定时任务
+              </span>
+            )}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+            <label className="t3m-checkbox-row">
+              <input
+                type="checkbox"
+                checked={enableWatchdog}
+                onChange={(e) => setEnableWatchdog(e.target.checked)}
+              />
+              启用定时自动巡检该主会话（每隔分钟自动唤醒核对并推进）：
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={180}
+              disabled={!enableWatchdog}
+              className="t3m-input"
+              style={{ width: "78px" }}
+              value={watchdogMinutes}
+              onChange={(e) => setWatchdogMinutes(Number(e.target.value) || 10)}
+            />
+            <span style={{ fontSize: "12px", color: "var(--muted-foreground)" }}>分钟</span>
+          </div>
+          {boundTask ? (
+            <div className="t3m-task-live-card">
+              <div className="t3m-task-live-row">
+                <strong>{boundTask.title || "已绑定巡检任务"}</strong>
+                <span style={{ fontSize: "11.5px", color: "var(--muted-foreground)" }}>
+                  已触发 {boundTask.runCount ?? 0} 次 · 上次状态：
+                  {boundTask.lastRunStatus || "never"}
+                  {nextRunLabel && boundTask.enabled ? ` · 下次：${nextRunLabel}` : ""}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="t3m-policy-quick-btn"
+                  disabled={taskBusy}
+                  onClick={() => {
+                    setTaskBusy(true);
+                    void onRunTaskNow(boundTask).finally(() => setTaskBusy(false));
+                  }}
+                >
+                  ▶ 立即巡检一次
+                </button>
+                <button
+                  type="button"
+                  className="t3m-policy-quick-btn"
+                  disabled={taskBusy}
+                  onClick={() => {
+                    setTaskBusy(true);
+                    const nextEn = !boundTask.enabled;
+                    void onToggleTask(boundTask, nextEn)
+                      .then(() => setEnableWatchdog(nextEn))
+                      .finally(() => setTaskBusy(false));
+                  }}
+                >
+                  {boundTask.enabled ? "⏸ 暂停定时任务" : "▶ 恢复定时任务"}
+                </button>
+                <button
+                  type="button"
+                  className="t3m-policy-quick-btn"
+                  style={{ color: "var(--destructive, #ef4444)" }}
+                  disabled={taskBusy}
+                  onClick={() => {
+                    setTaskBusy(true);
+                    void onDeleteTask(boundTask)
+                      .then(() => setEnableWatchdog(false))
+                      .finally(() => setTaskBusy(false));
+                  }}
+                >
+                  🗑 删除定时任务
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="t3m-policy-hint">
+              勾选并保存后，将直接通过 T3 原生 Scheduled Tasks 在服务端为本主会话创建定时巡检，即使切走页面也会按时唤醒主会话。
+            </div>
+          )}
+        </div>
+
+        <div className="t3m-policy-section">
+          <div className="t3m-policy-section-title">3. 验收标准与验收命令</div>
+          <div className="t3m-field">
+            <label>自动验收命令（可选，每波合并或收尾前执行）</label>
+            <input
+              className="t3m-input"
+              placeholder="例如：yarn build && yarn node --test 或 pnpm test"
+              value={verificationCommand}
+              onChange={(e) => setVerificationCommand(e.target.value)}
+            />
+          </div>
+          <div className="t3m-field">
+            <label>验收标准（每行一条，主会话验收子任务时逐项核对）</label>
+            <textarea
+              className="t3m-textarea"
+              rows={3}
+              placeholder={
+                "例如：\n1. 新旧系统 Chrome 隔离回放对比功能与权限一致\n2. 生产构建与核心单测全部通过\n3. 逐文件本地提交，不改全局路由与无关文件"
+              }
+              value={acceptanceCriteria}
+              onChange={(e) => setAcceptanceCriteria(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="t3m-policy-section">
+          <div className="t3m-policy-section-title">4. 结束标志 / 终止条件</div>
+          <div className="t3m-field">
+            <label>满足什么条件后停止循环并输出 [MISSION_COMPLETE]</label>
+            <textarea
+              className="t3m-textarea"
+              rows={2}
+              placeholder="例如：当采购全模块审计清单所有页面均完成迁移、验收通过且无阻塞缺项时，输出 [MISSION_COMPLETE] 并停止派发新波次。"
+              value={completionMarker}
+              onChange={(e) => setCompletionMarker(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: "8px",
+            flexWrap: "wrap",
+            marginTop: "2px",
+          }}
+        >
+          <span className="t3m-policy-hint">
+            “仅保存”不会打断当前执行；“保存并立即下发”会向主会话发送策略更新消息。
+          </span>
+          <div style={{ display: "flex", gap: "8px", marginLeft: "auto" }}>
+            <button
+              type="button"
+              className="t3m-btn"
+              onClick={onClose}
+              disabled={Boolean(savingMode)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="t3m-btn"
+              disabled={Boolean(savingMode)}
+              onClick={() => void handleAction(false)}
+            >
+              {savingMode === "save" ? "正在保存…" : "仅保存并同步定时任务"}
+            </button>
+            <button
+              type="button"
+              className="t3m-btn t3m-btn-primary"
+              disabled={Boolean(savingMode)}
+              onClick={() => void handleAction(true)}
+            >
+              {savingMode === "apply" ? "正在下发…" : "保存并立即下发给主会话"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 class MissionErrorBoundary extends React.Component<
   { readonly children: React.ReactNode },
   { readonly hasError: boolean }
@@ -673,9 +1025,29 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
   const runThreadTitles = useAtomQueryRunner(orchestrationEnvironment.threadTitles, QUERY_OPTS);
   const runFullDiff = useAtomQueryRunner(orchestrationEnvironment.fullThreadDiff, QUERY_OPTS);
   const runDiffPreview = useAtomQueryRunner(reviewEnvironment.diffPreview, QUERY_OPTS);
+  const upsertScheduledTaskCmd = useAtomCommand(
+    serverEnvironment.upsertScheduledTask,
+    COMMAND_OPTS,
+  );
+  const setScheduledTaskEnabledCmd = useAtomCommand(
+    serverEnvironment.setScheduledTaskEnabled,
+    COMMAND_OPTS,
+  );
+  const deleteScheduledTaskCmd = useAtomCommand(
+    serverEnvironment.deleteScheduledTask,
+    COMMAND_OPTS,
+  );
+  const runScheduledTaskNowCmd = useAtomCommand(
+    serverEnvironment.runScheduledTaskNow,
+    COMMAND_OPTS,
+  );
 
   const [isOpen, setIsOpen] = useState(false);
   const [showNewModal, setShowNewModal] = useState(false);
+  const [showPolicyModal, setShowPolicyModal] = useState(false);
+  const [policiesByKey, setPoliciesByKey] = useState<Record<string, Partial<MissionPolicy>>>(() =>
+    readStoredPolicies(),
+  );
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [navTab, setNavTab] = useState<"split" | "all">("split");
   const [navSearch, setNavSearch] = useState("");
@@ -735,13 +1107,14 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
       if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
         setIsOpen((prev) => !prev);
-      } else if (e.key === "Escape" && showNewModal) {
+      } else if (e.key === "Escape" && (showNewModal || showPolicyModal)) {
         setShowNewModal(false);
+        setShowPolicyModal(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showNewModal]);
+  }, [showNewModal, showPolicyModal]);
 
   useEffect(() => {
     if (!isOpen || allShells.length === 0) return undefined;
@@ -1073,6 +1446,46 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
     });
   }, [activeMission, missionFamilyShells, projectionsMap, titlesById, nowTick]);
 
+  const scheduledTasksAtom = useMemo(
+    () =>
+      isOpen && activeMission?.environmentId
+        ? serverEnvironment.scheduledTasksLive({
+            environmentId: EnvironmentId.make(activeMission.environmentId),
+            input: {},
+          })
+        : null,
+    [isOpen, activeMission?.environmentId],
+  );
+  const scheduledTasksQuery = useEnvironmentQuery(scheduledTasksAtom);
+  const boundScheduledTasks = useMemo(() => {
+    const tasks = scheduledTasksQuery.data?.tasks;
+    if (!Array.isArray(tasks) || !activeMission?.rootThreadId) return [];
+    return (tasks as ReadonlyArray<MissionBoundScheduledTaskLike>).filter(
+      (t) => t && t.threadId === activeMission.rootThreadId,
+    );
+  }, [scheduledTasksQuery.data?.tasks, activeMission?.rootThreadId]);
+
+  const activeBoundTask = useMemo(() => {
+    if (boundScheduledTasks.length === 0) return null;
+    const storedId = activeMission ? policiesByKey[activeMission.key]?.scheduledTaskId : null;
+    if (storedId) {
+      const exact = boundScheduledTasks.find((t) => t.id === storedId);
+      if (exact) return exact;
+    }
+    return boundScheduledTasks.find((t) => t.enabled) ?? boundScheduledTasks[0] ?? null;
+  }, [boundScheduledTasks, activeMission, policiesByKey]);
+
+  const activePolicy = useMemo(() => {
+    const stored = activeMission ? (policiesByKey[activeMission.key] ?? null) : null;
+    const boardMax =
+      typeof graph?.boardPlan?.maxWaves === "number" ? graph.boardPlan.maxWaves : undefined;
+    const mergedRaw = stored ?? (boardMax ? { maxWaves: boardMax } : null);
+    return normalizeMissionPolicy(mergedRaw, {
+      currentWave: graph?.stats.waveCount ?? 0,
+      boundTask: activeBoundTask,
+    });
+  }, [activeMission, policiesByKey, graph?.stats.waveCount, graph?.boardPlan?.maxWaves, activeBoundTask]);
+
   useEffect(() => {
     if (!activeMission) return;
     setSelectedNodeId((prev) =>
@@ -1202,6 +1615,14 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
 
   const handlePauseNextWave = async () => {
     if (!graph?.rootNode?.threadId || !graph.rootNode.environmentId) return;
+    if (activeMission) {
+      const nextPolicy = { ...activePolicy, autoLoop: false, updatedAt: Date.now() };
+      setPoliciesByKey((prev) => {
+        const updated = { ...prev, [activeMission.key]: nextPolicy };
+        writeStoredPolicies(updated);
+        return updated;
+      });
+    }
     await startTurnCmd({
       environmentId: EnvironmentId.make(graph.rootNode.environmentId),
       input: {
@@ -1218,6 +1639,191 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
       },
     });
     flashBanner("已向主会话下达「本波收尾后暂停派发」指令");
+  };
+
+  const handleSavePolicy = async (
+    draftPolicy: MissionPolicy,
+    { notifyCoordinator = false }: { readonly notifyCoordinator?: boolean } = {},
+  ) => {
+    if (!activeMission || !graph) return;
+    const envStr = activeMission.environmentId;
+    const rootStr = activeMission.rootThreadId;
+    const rootShell =
+      missionFamilyShells.find((s) => s.id === rootStr) ??
+      rootProjection?.thread ??
+      allShells.find((s) => s.id === rootStr) ??
+      null;
+    const projectIdStr = activeMission.projectId ?? rootShell?.projectId ?? null;
+    const missionTitle = graph.rootNode.title || activeMission.title || "主会话";
+
+    let savedTaskId = activeBoundTask?.id ?? draftPolicy.scheduledTaskId ?? null;
+    let taskNote = "";
+
+    if (envStr && draftPolicy.enableWatchdog) {
+      const envId = EnvironmentId.make(envStr);
+      const rawSel = (rootShell?.modelSelection ?? activeBoundTask?.modelSelection ?? null) as {
+        readonly instanceId?: string;
+        readonly model?: string;
+      } | null;
+      const defaultProvider = providers.find((p) => p.enabled) ?? providers[0];
+      const resolvedModelSelection: ModelSelection | null =
+        rawSel && typeof rawSel === "object" && rawSel.instanceId && rawSel.model
+          ? (rawSel as ModelSelection)
+          : defaultProvider
+            ? {
+                instanceId: ProviderInstanceId.make(defaultProvider.instanceId),
+                model: defaultProvider.models[0]?.slug ?? DEFAULT_MODEL,
+              }
+            : null;
+
+      if (projectIdStr && resolvedModelSelection) {
+        const worktreePath = rootShell?.worktreePath ?? graph.rootNode.worktreePath ?? null;
+        const workspaceStrategy = worktreePath
+          ? ({ type: "existing_worktree", worktreePath } as const)
+          : ({ type: "root" } as const);
+        const taskRes = await upsertScheduledTaskCmd({
+          environmentId: envId,
+          input: {
+            ...(activeBoundTask
+              ? { id: ScheduledTaskId.make(activeBoundTask.id), requireExisting: true }
+              : {}),
+            title: activeBoundTask?.title || `[编排巡检] ${missionTitle.slice(0, 34)}`,
+            prompt: buildWatchdogTaskPrompt(draftPolicy, { missionTitle }),
+            enabled: true,
+            schedule: {
+              type: "interval",
+              everyMs: Math.max(1, draftPolicy.watchdogMinutes) * 60_000,
+            },
+            projectId: ProjectId.make(projectIdStr),
+            threadId: ThreadId.make(rootStr),
+            workspaceStrategy,
+            modelSelection: resolvedModelSelection,
+            runtimeMode: ((activeBoundTask?.runtimeMode as RuntimeMode | null) ??
+              "full-access") as RuntimeMode,
+            interactionMode: ((activeBoundTask?.interactionMode as ProviderInteractionMode | null) ??
+              "default") as ProviderInteractionMode,
+            creationSource: "web",
+          },
+        });
+        if (taskRes?._tag === "Success" && taskRes.value?.task?.id) {
+          savedTaskId = taskRes.value.task.id;
+          taskNote = `，已同步原生定时巡检（每 ${draftPolicy.watchdogMinutes} 分钟）`;
+        } else if (taskRes?._tag !== "Failure") {
+          taskNote = `，已同步原生定时巡检（每 ${draftPolicy.watchdogMinutes} 分钟）`;
+        } else {
+          taskNote = "（原生定时任务写入失败，已保留本地策略）";
+        }
+      } else {
+        taskNote = "（当前主会话缺少模型或项目信息，未能创建原生定时任务）";
+      }
+    } else if (envStr && !draftPolicy.enableWatchdog && activeBoundTask?.enabled) {
+      await setScheduledTaskEnabledCmd({
+        environmentId: EnvironmentId.make(envStr),
+        input: { id: ScheduledTaskId.make(activeBoundTask.id), enabled: false },
+      });
+      taskNote = "，已暂停原生定时巡检";
+    }
+
+    const finalPolicy: MissionPolicy = {
+      ...draftPolicy,
+      scheduledTaskId: savedTaskId,
+      updatedAt: Date.now(),
+    };
+    setPoliciesByKey((prev) => {
+      const updated = { ...prev, [activeMission.key]: finalPolicy };
+      writeStoredPolicies(updated);
+      return updated;
+    });
+
+    if (notifyCoordinator && envStr && rootStr) {
+      await startTurnCmd({
+        environmentId: EnvironmentId.make(envStr),
+        input: {
+          threadId: ThreadId.make(rootStr),
+          dispatchMode: isNodeActive(graph.rootNode.status) ? "queue" : "start",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          message: {
+            messageId: newMessageId(),
+            role: "user",
+            text: buildPolicyUpdatePrompt(finalPolicy, {
+              currentWave: graph.stats.waveCount,
+              missionTitle,
+            }),
+            attachments: [],
+          },
+        },
+      });
+      flashBanner(`编排策略已保存并立即下发给主会话${taskNote}`);
+    } else {
+      flashBanner(`编排策略已保存${taskNote}`);
+    }
+  };
+
+  const handleToggleScheduledTask = async (
+    task: MissionBoundScheduledTaskLike,
+    enabled: boolean,
+  ) => {
+    if (!activeMission?.environmentId || !task?.id) return;
+    const res = await setScheduledTaskEnabledCmd({
+      environmentId: EnvironmentId.make(activeMission.environmentId),
+      input: { id: ScheduledTaskId.make(task.id), enabled },
+    });
+    if (res?._tag !== "Failure") {
+      setPoliciesByKey((prev) => {
+        const curr = prev[activeMission.key] ?? activePolicy;
+        const updated = {
+          ...prev,
+          [activeMission.key]: {
+            ...curr,
+            enableWatchdog: enabled,
+            scheduledTaskId: task.id,
+            updatedAt: Date.now(),
+          },
+        };
+        writeStoredPolicies(updated);
+        return updated;
+      });
+      flashBanner(enabled ? "已恢复该主会话的定时巡检任务" : "已暂停该主会话的定时巡检任务");
+    } else {
+      flashBanner("切换定时任务状态失败");
+    }
+  };
+
+  const handleRunScheduledTaskNow = async (task: MissionBoundScheduledTaskLike) => {
+    if (!activeMission?.environmentId || !task?.id) return;
+    const res = await runScheduledTaskNowCmd({
+      environmentId: EnvironmentId.make(activeMission.environmentId),
+      input: { id: ScheduledTaskId.make(task.id) },
+    });
+    flashBanner(res?._tag !== "Failure" ? "已立即触发一次定时巡检唤醒" : "触发定时巡检失败");
+  };
+
+  const handleDeleteScheduledTask = async (task: MissionBoundScheduledTaskLike) => {
+    if (!activeMission?.environmentId || !task?.id) return;
+    const res = await deleteScheduledTaskCmd({
+      environmentId: EnvironmentId.make(activeMission.environmentId),
+      input: { id: ScheduledTaskId.make(task.id) },
+    });
+    if (res?._tag !== "Failure") {
+      setPoliciesByKey((prev) => {
+        const curr = prev[activeMission.key] ?? activePolicy;
+        const updated = {
+          ...prev,
+          [activeMission.key]: {
+            ...curr,
+            enableWatchdog: false,
+            scheduledTaskId: null,
+            updatedAt: Date.now(),
+          },
+        };
+        writeStoredPolicies(updated);
+        return updated;
+      });
+      flashBanner("已删除该主会话绑定的定时巡检任务");
+    } else {
+      flashBanner("删除定时任务失败");
+    }
   };
 
   const handleStopNode = async (node: MissionNode) => {
@@ -1501,6 +2107,17 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
                   <button
                     type="button"
                     className="t3m-btn"
+                    data-testid="t3-custom-missions-policy-btn"
+                    onClick={() => setShowPolicyModal(true)}
+                    title="配置当前主会话的循环开关、轮次上限、原生定时巡检、验收标准与结束标志"
+                  >
+                    ⚙ 编排策略 / 定时任务
+                  </button>
+                ) : null}
+                {graph ? (
+                  <button
+                    type="button"
+                    className="t3m-btn"
                     onClick={() => void handlePingCoordinator()}
                     title="唤醒主会话汇总已完成子任务并派发下一波次"
                   >
@@ -1748,6 +2365,119 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
                           style={{ width: `${activePct}%` }}
                         />
                         <div className="t3m-progress-seg-wait" style={{ width: `${waitPct}%` }} />
+                      </div>
+                      <div
+                        className="t3m-policy-strip"
+                        data-testid="t3-custom-missions-policy-strip"
+                      >
+                        <button
+                          type="button"
+                          className="t3m-policy-chip"
+                          data-tone={activePolicy.autoLoop ? "on" : "warn"}
+                          onClick={() => setShowPolicyModal(true)}
+                          title="点击修改循环策略"
+                        >
+                          {activePolicy.autoLoop ? "↻ 自动循环：开启" : "⏸ 自动循环：已暂停"}
+                        </button>
+                        <button
+                          type="button"
+                          className="t3m-policy-chip"
+                          data-tone={
+                            graph.stats.waveCount >= activePolicy.maxWaves ? "warn" : "info"
+                          }
+                          onClick={() => setShowPolicyModal(true)}
+                          title="点击修改波次上限与并行数"
+                        >
+                          轮次：{graph.stats.waveCount} / {activePolicy.maxWaves} 波 · 并行 ≤
+                          {activePolicy.maxConcurrency}
+                        </button>
+                        <button
+                          type="button"
+                          className="t3m-policy-chip"
+                          data-tone={
+                            activeBoundTask?.enabled
+                              ? "on"
+                              : activeBoundTask
+                                ? "warn"
+                                : undefined
+                          }
+                          onClick={() => setShowPolicyModal(true)}
+                          title="点击配置或管理绑定到本主会话的 T3 原生定时巡检任务"
+                        >
+                          {activeBoundTask
+                            ? activeBoundTask.enabled
+                              ? `⏱ 定时巡检：每 ${activePolicy.watchdogMinutes} 分（运行中）`
+                              : "⏱ 定时巡检：已暂停"
+                            : "⏱ 定时巡检：未配置"}
+                        </button>
+                        {activePolicy.verificationCommand || activePolicy.acceptanceCriteria ? (
+                          <button
+                            type="button"
+                            className="t3m-policy-chip"
+                            data-tone="info"
+                            onClick={() => setShowPolicyModal(true)}
+                            title={
+                              activePolicy.verificationCommand || activePolicy.acceptanceCriteria
+                            }
+                          >
+                            ✓ 验收标准：
+                            {activePolicy.verificationCommand
+                              ? activePolicy.verificationCommand.slice(0, 22)
+                              : "已配置"}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="t3m-policy-chip"
+                            onClick={() => setShowPolicyModal(true)}
+                          >
+                            + 设置验收标准
+                          </button>
+                        )}
+                        {activePolicy.completionMarker ? (
+                          <button
+                            type="button"
+                            className="t3m-policy-chip"
+                            data-tone="info"
+                            onClick={() => setShowPolicyModal(true)}
+                            title={activePolicy.completionMarker}
+                          >
+                            ⚑ 结束标志：{activePolicy.completionMarker.slice(0, 18)}
+                            {activePolicy.completionMarker.length > 18 ? "…" : ""}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="t3m-policy-chip"
+                            onClick={() => setShowPolicyModal(true)}
+                          >
+                            + 设置结束标志
+                          </button>
+                        )}
+                        {activeBoundTask ? (
+                          <>
+                            <button
+                              type="button"
+                              className="t3m-policy-quick-btn"
+                              onClick={() => void handleRunScheduledTaskNow(activeBoundTask)}
+                              title="立即执行一次定时巡检唤醒"
+                            >
+                              ▶ 立即巡检
+                            </button>
+                            <button
+                              type="button"
+                              className="t3m-policy-quick-btn"
+                              onClick={() =>
+                                void handleToggleScheduledTask(
+                                  activeBoundTask,
+                                  !activeBoundTask.enabled,
+                                )
+                              }
+                            >
+                              {activeBoundTask.enabled ? "暂停定时" : "恢复定时"}
+                            </button>
+                          </>
+                        ) : null}
                       </div>
                     </div>
 
@@ -2014,6 +2744,19 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
                 defaultProjectId={activeMission?.projectId ?? null}
                 onClose={() => setShowNewModal(false)}
                 onCreate={handleCreateMission}
+              />
+            ) : null}
+            {showPolicyModal && activeMission && graph ? (
+              <MissionPolicyModal
+                missionTitle={graph.rootNode.title || activeMission.title}
+                currentWave={graph.stats.waveCount}
+                policy={activePolicy}
+                boundTask={activeBoundTask}
+                onClose={() => setShowPolicyModal(false)}
+                onSave={handleSavePolicy}
+                onRunTaskNow={handleRunScheduledTaskNow}
+                onToggleTask={handleToggleScheduledTask}
+                onDeleteTask={handleDeleteScheduledTask}
               />
             ) : null}
           </div>,

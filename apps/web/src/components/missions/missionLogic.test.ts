@@ -4,6 +4,8 @@ import {
   buildCoordinatorPrompt,
   buildMissionGraph,
   buildNodeLineage,
+  buildPolicyUpdatePrompt,
+  buildWatchdogTaskPrompt,
   cleanCommandPreview,
   cleanDisplayPrompt,
   discoverMissionSummaries,
@@ -12,6 +14,7 @@ import {
   extractMissionBoardPlan,
   formatDurationMs,
   formatReviewDiffPreview,
+  normalizeMissionPolicy,
   parseIsoMs,
   splitReadableBlocks,
 } from "./missionLogic";
@@ -287,6 +290,32 @@ describe("missionLogic", () => {
     });
     expect(cleanDisplayPrompt(prompt)).toBe("实现订单导出");
     expect(extractMissionBoardPlan({ messages: [{ role: "assistant", text: prompt }] })?.maxWaves).toBe(6);
+
+    const pol = normalizeMissionPolicy(
+      {
+        autoLoop: false,
+        maxWaves: 8,
+        maxConcurrency: 4,
+        enableWatchdog: true,
+        watchdogMinutes: 15,
+        verificationCommand: "yarn build && yarn test",
+        acceptanceCriteria: "Chrome 回放通过\n逐文件本地提交",
+        completionMarker: "采购审计清单全部完成",
+      },
+      { currentWave: 4 },
+    );
+    expect(pol.autoLoop).toBe(false);
+    expect(pol.maxWaves).toBe(8);
+    expect(pol.watchdogMinutes).toBe(15);
+
+    const policyMsg = buildPolicyUpdatePrompt(pol, { currentWave: 4, missionTitle: "采购迁移" });
+    expect(policyMsg).toContain("[T3_MISSION_POLICY_UPDATE]");
+    expect(policyMsg).toContain("关闭自动循环");
+    expect(policyMsg).toContain("采购审计清单全部完成");
+
+    const watchdogMsg = buildWatchdogTaskPrompt(pol, { missionTitle: "采购迁移" });
+    expect(watchdogMsg).toContain("编排指挥台定时巡检");
+    expect(watchdogMsg).toContain("采购审计清单全部完成");
 
     expect(
       extractLatestCheckpointTurnCount({

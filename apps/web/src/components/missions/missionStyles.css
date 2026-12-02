@@ -1236,3 +1236,118 @@
   border: 1px solid color-mix(in srgb, var(--primary, #6366f1) 45%, var(--border));
   color: var(--foreground);
 }
+
+/* Mission Policy Summary Strip (visible directly in Mission Control header) */
+.t3m-policy-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed color-mix(in srgb, var(--border) 75%, transparent);
+}
+
+.t3m-policy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--secondary) 75%, transparent);
+  color: var(--foreground);
+  font-size: 11.5px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.t3m-policy-chip:hover {
+  border-color: var(--primary, #6366f1);
+  background: color-mix(in srgb, var(--primary, #6366f1) 12%, var(--secondary));
+}
+
+.t3m-policy-chip[data-tone="on"] {
+  border-color: color-mix(in srgb, var(--success, #22c55e) 50%, var(--border));
+  background: color-mix(in srgb, var(--success, #22c55e) 12%, transparent);
+  color: var(--success, #22c55e);
+}
+
+.t3m-policy-chip[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--warning, #f59e0b) 50%, var(--border));
+  background: color-mix(in srgb, var(--warning, #f59e0b) 12%, transparent);
+  color: var(--warning, #f59e0b);
+}
+
+.t3m-policy-chip[data-tone="info"] {
+  border-color: color-mix(in srgb, var(--info, #3b82f6) 50%, var(--border));
+  background: color-mix(in srgb, var(--info, #3b82f6) 12%, transparent);
+  color: var(--info, #3b82f6);
+}
+
+.t3m-policy-quick-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.t3m-policy-quick-btn:hover:not(:disabled) {
+  color: var(--foreground);
+  border-color: var(--primary, #6366f1);
+  background: color-mix(in srgb, var(--primary, #6366f1) 10%, transparent);
+}
+
+.t3m-modal-wide {
+  width: min(680px, 100%);
+}
+
+.t3m-policy-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius, 10px);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--secondary) 45%, transparent);
+}
+
+.t3m-policy-section-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--foreground);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.t3m-policy-hint {
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+  line-height: 1.5;
+}
+
+.t3m-task-live-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--info, #3b82f6) 40%, var(--border));
+  background: color-mix(in srgb, var(--info, #3b82f6) 8%, var(--card, #18181b));
+  font-size: 12px;
+}
+
+.t3m-task-live-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
