@@ -3,6 +3,8 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   buildCoordinatorPrompt,
   buildMissionGraph,
+  buildNodeLineage,
+  cleanCommandPreview,
   cleanDisplayPrompt,
   discoverMissionSummaries,
   extractInlineFileChangeDiff,
@@ -10,6 +12,8 @@ import {
   extractMissionBoardPlan,
   formatDurationMs,
   formatReviewDiffPreview,
+  parseIsoMs,
+  splitReadableBlocks,
 } from "./missionLogic";
 
 describe("missionLogic", () => {
@@ -114,10 +118,93 @@ describe("missionLogic", () => {
     expect(graph.rootNode.brief).toBe("完成权限重构");
     expect(graph.waves).toHaveLength(1);
     const child = graph.nodesById.get("sub-w1");
-    expect(child?.ticker).toBe("> pnpm test src/rbac.test.ts");
+    expect(child?.ticker).toBe("运行测试 · pnpm test src/rbac.test.ts");
     expect(formatDurationMs(child?.elapsedMs)).toBe("04m00s");
     expect(graph.plannedWaves).toHaveLength(1);
     expect(graph.stats.plannedTaskCount).toBe(2);
+  });
+
+  it("cleans pwsh wrappers, orders DateTime.Utc waves chronologically, and splits dense prose", () => {
+    const pwshCmd =
+      '"C:\\Users\\xinyun\\AppData\\Local\\Microsoft\\WindowsApps\\Microsoft.PowerShell_8wekyb3d8bbwe\\pwsh.exe" -Command \'$x=1; yarn node --test tests/cooperative-drafts.test.js\'';
+    const cleaned = cleanCommandPreview(pwshCmd);
+    expect(cleaned).toContain("运行测试");
+    expect(cleaned).not.toMatch(/WindowsApps|PowerShell/i);
+
+    expect(parseIsoMs({ epochMillis: 1700000000000 })).toBe(1700000000000);
+
+    const graph = buildMissionGraph({
+      rootThreadId: "root-1",
+      environmentId: "env-1",
+      familyThreads: [
+        { id: "root-1", environmentId: "env-1", title: "主会话", status: "idle" },
+        {
+          id: "thread:delegated-task:w2",
+          environmentId: "env-1",
+          title: "第二波任务",
+          status: "running",
+          createdAt: { epochMillis: Date.parse("2026-12-02T08:32:00Z") },
+          lineage: { rootThreadId: "root-1", parentThreadId: "root-1", relationshipToParent: "subagent" },
+        },
+        {
+          id: "thread:subagent:w1",
+          environmentId: "env-1",
+          title: "第一波任务",
+          status: "completed",
+          createdAt: { epochMillis: Date.parse("2026-12-02T03:22:00Z") },
+          lineage: { rootThreadId: "root-1", parentThreadId: "root-1", relationshipToParent: "subagent" },
+        },
+      ],
+      projectionsById: new Map([
+        [
+          "root-1",
+          {
+            runs: [
+              { id: "run:9", ordinal: 9, status: "completed" },
+              { id: "run:10", ordinal: 10, status: "completed" },
+            ],
+            subagents: [
+              {
+                id: "sa-1",
+                runId: "run:9",
+                childThreadId: "thread:subagent:w1",
+                status: "completed",
+                startedAt: { epochMillis: Date.parse("2026-12-02T03:22:00Z") },
+                summary: "已补齐供应商待审核列表与审批操作。",
+              },
+              {
+                id: "sa-2",
+                runId: "run:10",
+                childThreadId: "thread:delegated-task:w2",
+                status: "running",
+                startedAt: { epochMillis: Date.parse("2026-12-02T08:32:00Z") },
+              },
+            ],
+          },
+        ],
+        [
+          "thread:subagent:w1",
+          {
+            visibleTurnItems: [{ item: { type: "command_execution", input: pwshCmd } }],
+          },
+        ],
+      ]),
+    });
+
+    expect(graph.nodesById.get("thread:subagent:w1")?.waveIndex).toBe(1);
+    expect(graph.nodesById.get("thread:delegated-task:w2")?.waveIndex).toBe(2);
+    expect(graph.nodesById.get("thread:subagent:w1")?.ticker).toBe("已补齐供应商待审核列表与审批操作。");
+
+    const lineage = buildNodeLineage("thread:delegated-task:w2", graph.nodesById);
+    expect(lineage.map((n) => n.id)).toEqual(["root-1", "thread:delegated-task:w2"]);
+
+    const briefClean = cleanDisplayPrompt("Act as the implementation sub-agent for this task.\n\n从当前父会话继续。");
+    expect(briefClean).toBe("从当前父会话继续。");
+
+    const dense =
+      "从当前父会话提交 b9c9695 的独立工作树继续采购全模块审计已列明的需求中心缺项。第一业务切片是独立物料计划采购建议的自定义付款方式与定金编辑，同会话后续按条件实现按份额采购。先用 Chrome 隔离回放实际旧入口并核对 DTO、权限、精度、份额为 0 等边界场景。每个可验切片用 Yarn 与本地单测验证，完成后逐文件提交并汇报验收结果。";
+    const blocks = splitReadableBlocks(dense);
+    expect(blocks.length).toBeGreaterThanOrEqual(2);
   });
 
   it("generates coordinator prompt and extracts checkpoint/review diffs", () => {

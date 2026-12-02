@@ -1,6 +1,6 @@
 /**
- * Pure data transformation, wave clustering, Diff extraction, and Coordinator prompt
- * generation for the T3 Code Mission Control (主子会话编排指挥台) feature.
+ * Pure data transformation, wave clustering, Diff extraction, readable summary
+ * formatting, and Coordinator prompt generation for T3 Code Mission Control.
  */
 
 export const MISSION_MARKER = "T3_MISSION_BOARD";
@@ -34,15 +34,15 @@ export interface MissionShellLike {
   readonly status?: string | null;
   readonly activityRunStatus?: string | null;
   readonly latestRunId?: string | null;
-  readonly latestRun?: { readonly status?: string | null; readonly completedAt?: string | null } | null;
+  readonly latestRun?: { readonly status?: string | null; readonly completedAt?: unknown } | null;
   readonly pendingRuntimeRequest?: { readonly kind?: string | null } | null;
   readonly modelSelection?: string | { readonly model?: string | null; readonly modelId?: string | null } | null;
   readonly driver?: string | null;
   readonly branch?: string | null;
   readonly worktreePath?: string | null;
-  readonly createdAt?: string | null;
-  readonly updatedAt?: string | null;
-  readonly archivedAt?: string | null;
+  readonly createdAt?: unknown;
+  readonly updatedAt?: unknown;
+  readonly archivedAt?: unknown;
   readonly lineage?: {
     readonly rootThreadId?: string | null;
     readonly parentThreadId?: string | null;
@@ -52,15 +52,23 @@ export interface MissionShellLike {
   readonly forkedFrom?: { readonly type?: string | null; readonly threadId?: string | null } | null;
 }
 
+export interface MissionProjectLike {
+  readonly id: string;
+  readonly title?: string | null;
+  readonly workspaceRoot?: string | null;
+}
+
 export interface MissionProjectionLike {
   readonly thread?: MissionShellLike | null;
   readonly runs?: ReadonlyArray<{
     readonly id?: string | null;
     readonly runId?: string | null;
+    readonly ordinal?: number | null;
     readonly status?: string | null;
-    readonly createdAt?: string | null;
-    readonly startedAt?: string | null;
-    readonly completedAt?: string | null;
+    readonly requestedAt?: unknown;
+    readonly createdAt?: unknown;
+    readonly startedAt?: unknown;
+    readonly completedAt?: unknown;
   }>;
   readonly subagents?: ReadonlyArray<MissionSubagentLike>;
   readonly messages?: ReadonlyArray<{
@@ -110,10 +118,19 @@ export interface MissionSubagentLike {
   readonly result?: string | null;
   readonly modelSelection?: string | { readonly model?: string | null; readonly modelId?: string | null } | null;
   readonly driver?: string | null;
-  readonly startedAt?: string | null;
-  readonly createdAt?: string | null;
-  readonly completedAt?: string | null;
-  readonly updatedAt?: string | null;
+  readonly startedAt?: unknown;
+  readonly createdAt?: unknown;
+  readonly completedAt?: unknown;
+  readonly updatedAt?: unknown;
+}
+
+export interface MissionChildPreview {
+  readonly id: string;
+  readonly title: string;
+  readonly status: MissionNodeStatus;
+  readonly parentId: string;
+  readonly isNested: boolean;
+  readonly relationship: "fork" | "subagent";
 }
 
 export interface MissionSummary {
@@ -121,13 +138,16 @@ export interface MissionSummary {
   readonly environmentId: string | null | undefined;
   readonly rootThreadId: string;
   readonly projectId: string | null;
+  readonly projectName: string;
   readonly title: string;
   readonly isMission: boolean;
   readonly childCount: number;
+  readonly completedChildren: number;
   readonly runningChildren: number;
   readonly waitingChildren: number;
   readonly rootStatus: MissionNodeStatus;
   readonly updatedAtMs: number;
+  readonly childPreviews: ReadonlyArray<MissionChildPreview>;
 }
 
 export interface MissionNode {
@@ -152,6 +172,7 @@ export interface MissionNode {
   readonly brief: string;
   readonly report: string;
   readonly ticker: string;
+  readonly liveAction: string;
   readonly childrenIds: string[];
 }
 
@@ -165,6 +186,7 @@ export interface MissionEdge {
 export interface MissionWave {
   readonly waveIndex: number;
   readonly label: string;
+  startedAtMs: number | null;
   readonly nodes: MissionNode[];
   completedCount: number;
   runningCount: number;
@@ -205,11 +227,30 @@ export interface MissionGraph {
   };
 }
 
+export interface ReadableBlock {
+  readonly kind: "heading" | "bullet" | "paragraph" | "code";
+  readonly text: string;
+}
+
 export function parseIsoMs(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "object" && value !== null && "epochMillis" in value) {
-    const epoch = (value as { epochMillis?: unknown }).epochMillis;
-    if (typeof epoch === "number" && Number.isFinite(epoch)) return epoch;
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === "object" && value !== null) {
+    if ("epochMillis" in value) {
+      const epoch = (value as { epochMillis?: unknown }).epochMillis;
+      if (typeof epoch === "number" && Number.isFinite(epoch)) return epoch;
+    }
+    if ("toEpochMillis" in value && typeof (value as { toEpochMillis?: unknown }).toEpochMillis === "function") {
+      try {
+        const ms = (value as { toEpochMillis: () => unknown }).toEpochMillis();
+        if (typeof ms === "number" && Number.isFinite(ms)) return ms;
+      } catch {
+        // Ignore custom objects with failing method.
+      }
+    }
   }
   if (typeof value !== "string" || !value) return null;
   const ms = Date.parse(value);
@@ -226,6 +267,22 @@ export function formatDurationMs(ms: number | null | undefined): string {
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
   return `${hours}h${String(remMins).padStart(2, "0")}m`;
+}
+
+export function formatShortTime(ms: number | null | undefined, nowMs = Date.now()): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
+  const d = new Date(ms);
+  const now = new Date(nowMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return hhmm;
+  }
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
 }
 
 export function normalizeNodeStatus(
@@ -331,6 +388,103 @@ export function formatModelBadge(
   return `${cleaned.slice(0, 18)}…`;
 }
 
+export function cleanCommandPreview(rawCmd: string): string {
+  if (typeof rawCmd !== "string" || !rawCmd.trim()) return "";
+  let s = rawCmd.trim().replace(/\s+/g, " ");
+
+  const shellWrap =
+    /^(?:["'][^"']*(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?["']|(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*(?:-(?:Command|c|lc)|\/[cC])\s+([\s\S]+)$/i;
+  const wrapped = shellWrap.exec(s);
+  if (wrapped?.[1]) {
+    s = wrapped[1].trim();
+    if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
+      s = s.slice(1, -1).trim();
+    }
+  }
+
+  const segments = s
+    .split(/\s*;\s*|\s*&&\s*/)
+    .map((part) => part.trim())
+    .filter(
+      (part) =>
+        part &&
+        !/^\$[A-Za-z0-9_:]+=/.test(part) &&
+        !/^if\s*\(\s*\$/.test(part) &&
+        !/^Get-Content\b/i.test(part) &&
+        !/^Set-Location\b|^cd\s+/i.test(part),
+    );
+  const core = segments[0] || s;
+  const lower = core.toLowerCase();
+
+  if (
+    /\b(?:vitest|jest|pytest|playwright|node\s+--test)\b/.test(lower) ||
+    /\b(?:yarn|pnpm|npm)\s+(?:run\s+)?test\b/.test(lower)
+  ) {
+    return `运行测试 · ${core.slice(0, 48)}`;
+  }
+  if (/\b(?:browser|chrome|chromium)\b/.test(lower) && /\bnode\b/.test(lower)) {
+    return `浏览器回放验证 · ${core.slice(0, 44)}`;
+  }
+  if (/\b(?:yarn|pnpm|npm|vite|tsc)\s+(?:run\s+)?(?:build|typecheck|check)\b/.test(lower)) {
+    return `构建 / 类型检查 · ${core.slice(0, 44)}`;
+  }
+  if (/^git\s+(status|diff|commit|log|branch|checkout|merge|add)\b/.test(lower)) {
+    return `Git · ${core.slice(0, 48)}`;
+  }
+  return `> ${core.slice(0, 64)}`;
+}
+
+export function splitReadableBlocks(text: string | null | undefined): ReadableBlock[] {
+  if (typeof text !== "string" || !text.trim()) return [];
+  const normalized = text.replace(/\r\n/g, "\n").trim();
+  const blocks: ReadableBlock[] = [];
+  const rawSections = normalized.split(/\n{2,}/);
+
+  for (const section of rawSections) {
+    const trimmed = section.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.startsWith("```")) {
+      const codeBody = trimmed.replace(/^```[^\n]*\n?/, "").replace(/\n?```$/, "");
+      if (codeBody.trim()) blocks.push({ kind: "code", text: codeBody });
+      continue;
+    }
+
+    const lines = trimmed
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    for (const line of lines) {
+      if (/^#{1,4}\s+/.test(line)) {
+        blocks.push({ kind: "heading", text: line.replace(/^#{1,4}\s+/, "").trim() });
+      } else if (/^(?:[-*•]|\d+[.)、])\s+/.test(line)) {
+        blocks.push({ kind: "bullet", text: line.replace(/^(?:[-*•]|\d+[.)、])\s+/, "").trim() });
+      } else if (/^【[^】]+】/.test(line)) {
+        blocks.push({ kind: "heading", text: line });
+      } else if (line.length > 85 && line.includes("。")) {
+        const sentences = line.match(/[^。！？]+[。！？]?/g) ?? [line];
+        let buf = "";
+        let count = 0;
+        for (const sent of sentences) {
+          const piece = sent.trim();
+          if (!piece) continue;
+          buf += piece;
+          count += 1;
+          if (count >= 2 || buf.length >= 75) {
+            blocks.push({ kind: "paragraph", text: buf });
+            buf = "";
+            count = 0;
+          }
+        }
+        if (buf) blocks.push({ kind: "paragraph", text: buf });
+      } else {
+        blocks.push({ kind: "paragraph", text: line });
+      }
+    }
+  }
+  return blocks;
+}
+
 export function extractMissionBoardPlan(projection: MissionProjectionLike | null): MissionBoardPlan | null {
   if (!projection || !Array.isArray(projection.messages)) return null;
   const pattern = /<!--\s*T3_MISSION_BOARD\s*([\s\S]*?)-->/g;
@@ -406,12 +560,14 @@ export function extractInlineFileChangeDiff(projection: MissionProjectionLike | 
     .find((c) => c?.status === "ready" && Array.isArray(c.files) && c.files.length > 0);
   if (latestReady?.files) {
     return latestReady.files
-      .map((f: NonNullable<NonNullable<MissionProjectionLike["checkpoints"]>[number]["files"]>[number]) => {
-        const p = f.path ?? f.newPath ?? f.filePath ?? "";
-        const add = typeof f.additions === "number" ? `+${f.additions}` : "";
-        const del = typeof f.deletions === "number" ? `-${f.deletions}` : "";
-        return `${p}${add || del ? ` (${[add, del].filter(Boolean).join(" / ")})` : ""}`.trim();
-      })
+      .map(
+        (f: NonNullable<NonNullable<MissionProjectionLike["checkpoints"]>[number]["files"]>[number]) => {
+          const p = f.path ?? f.newPath ?? f.filePath ?? "";
+          const add = typeof f.additions === "number" ? `+${f.additions}` : "";
+          const del = typeof f.deletions === "number" ? `-${f.deletions}` : "";
+          return `${p}${add || del ? ` (${[add, del].filter(Boolean).join(" / ")})` : ""}`.trim();
+        },
+      )
       .filter(Boolean)
       .join("\n");
   }
@@ -465,8 +621,8 @@ function summarizeTurnItem(entry: unknown): string | null {
       item.commandLine ??
       item.title ??
       "";
-    const cmd = String(rawCmd).trim().replace(/\s+/g, " ");
-    return cmd ? `> ${cmd}` : "> 正在执行终端命令";
+    const cleaned = cleanCommandPreview(String(rawCmd));
+    return cleaned || "正在执行终端命令";
   }
   if (type === "file_change" || type === "file_edit" || type === "patch") {
     const changes = Array.isArray(item.changes) ? (item.changes as ReadonlyArray<{ path?: unknown }>) : [];
@@ -487,9 +643,19 @@ function summarizeTurnItem(entry: unknown): string | null {
   return null;
 }
 
+function firstReportSummaryLine(report: string): string {
+  if (typeof report !== "string" || !report.trim()) return "";
+  const line = report
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^#+\s*|^[-*•]\s*|^【[^】]+】[:：]?\s*/, "").trim())
+    .find((l) => l.length > 0 && !l.startsWith("```"));
+  return line || "";
+}
+
 function extractThreadTextDetails(
   projection: MissionProjectionLike | null,
   fallbackSubagent: MissionSubagentLike | null = null,
+  status: MissionNodeStatus = "idle",
 ) {
   const messages = Array.isArray(projection?.messages) ? projection.messages : [];
   const items = projection?.visibleTurnItems ?? projection?.turnItems ?? [];
@@ -526,37 +692,37 @@ function extractThreadTextDetails(
     "";
   const report = cleanDisplayReport(rawReport);
 
-  let ticker: string | null = null;
+  let liveAction: string | null = null;
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const summary = summarizeTurnItem(items[i]);
     if (summary) {
-      ticker = summary;
+      liveAction = summary;
       break;
     }
   }
-  if (!ticker && report) {
-    const firstLine = report
-      .split(/\r?\n/)
-      .map((l) => l.replace(/^#+\s*|^[-*]\s*/, "").trim())
-      .find(Boolean);
-    if (firstLine) ticker = firstLine;
-  }
+  const reportSnippet = firstReportSummaryLine(report);
+  const ticker = isNodeActive(status)
+    ? liveAction || reportSnippet || ""
+    : reportSnippet || liveAction || "";
 
   return {
     brief: brief || "等待读取任务指令…",
     report: report || "",
-    ticker: ticker || "",
+    ticker,
+    liveAction: liveAction || "",
     messageCount: messages.length,
   };
 }
 
 export function cleanDisplayPrompt(text: string | null | undefined): string {
   if (typeof text !== "string" || !text.trim()) return "";
-  const markerIdx = text.indexOf("[T3_AUTO_COORDINATOR_PROTOCOL]");
+  let out = text;
+  const markerIdx = out.indexOf("[T3_AUTO_COORDINATOR_PROTOCOL]");
   if (markerIdx > 0) {
-    return text.slice(0, markerIdx).replace(/^#*\s*大任务目标[:：]?\s*/i, "").trim();
+    out = out.slice(0, markerIdx).replace(/^#*\s*大任务目标[:：]?\s*/i, "");
   }
-  return text.trim();
+  out = out.replace(/^Act as the [^\n.]*sub-?agent[^\n.]*\.?\s*/i, "");
+  return out.trim();
 }
 
 export function cleanDisplayReport(text: string | null | undefined): string {
@@ -582,9 +748,25 @@ function resolveRootIdForShell(
   return shell.id;
 }
 
+export function buildNodeLineage(
+  nodeId: string,
+  nodesById: ReadonlyMap<string, MissionNode>,
+): MissionNode[] {
+  const chain: MissionNode[] = [];
+  const visited = new Set<string>();
+  let curr: MissionNode | null = nodesById.get(nodeId) ?? null;
+  while (curr && !visited.has(curr.id)) {
+    visited.add(curr.id);
+    chain.unshift(curr);
+    curr = curr.parentThreadId ? (nodesById.get(curr.parentThreadId) ?? null) : null;
+  }
+  return chain;
+}
+
 export function discoverMissionSummaries(
   allShells: ReadonlyArray<MissionShellLike> | null | undefined,
   extraFamilyThreads: ReadonlyArray<MissionShellLike> = [],
+  projectsById: ReadonlyMap<string, MissionProjectLike> = new Map(),
 ): MissionSummary[] {
   const combined: MissionShellLike[] = [];
   const seen = new Set<string>();
@@ -652,18 +834,37 @@ export function discoverMissionSummaries(
 
     let runningChildren = 0;
     let waitingChildren = 0;
+    let completedChildren = 0;
     let latestMs = parseIsoMs(root?.updatedAt ?? root?.createdAt) ?? 0;
 
-    for (const child of group.children) {
+    const sortedChildren = [...group.children].sort(
+      (a, b) => (parseIsoMs(a.createdAt) ?? 0) - (parseIsoMs(b.createdAt) ?? 0),
+    );
+    const childPreviews: MissionChildPreview[] = [];
+
+    for (const child of sortedChildren) {
       const pendingKind = child.pendingRuntimeRequest?.kind ?? null;
       const st = normalizeNodeStatus(
         child.activityRunStatus ?? child.status,
         pendingKind && pendingKind !== "auth_refresh" ? pendingKind : null,
       );
       if (st === "running" || st === "queued") runningChildren += 1;
-      if (st === "waiting_approval" || st === "waiting_input") waitingChildren += 1;
+      else if (st === "waiting_approval" || st === "waiting_input") waitingChildren += 1;
+      else if (st === "completed") completedChildren += 1;
+
       const tMs = parseIsoMs(child.updatedAt ?? child.createdAt) ?? 0;
       if (tMs > latestMs) latestMs = tMs;
+
+      const parentId =
+        child.lineage?.parentThreadId ?? child.delegatedFrom?.threadId ?? group.rootThreadId;
+      childPreviews.push({
+        id: child.id,
+        title: child.title?.trim() || "子会话任务",
+        status: st,
+        parentId,
+        isNested: parentId !== group.rootThreadId,
+        relationship: child.lineage?.relationshipToParent === "fork" ? "fork" : "subagent",
+      });
     }
 
     const rootPending = root?.pendingRuntimeRequest?.kind ?? null;
@@ -671,19 +872,30 @@ export function discoverMissionSummaries(
       root?.activityRunStatus ?? root?.status,
       rootPending && rootPending !== "auth_refresh" ? rootPending : null,
     );
+    const projectId = root?.projectId ?? group.children[0]?.projectId ?? null;
+    const projectObj = projectId ? projectsById.get(projectId) : null;
+    const projectName =
+      projectObj?.title?.trim() ||
+      (projectObj?.workspaceRoot
+        ? String(projectObj.workspaceRoot).split(/[/\\]/).filter(Boolean).pop() ?? ""
+        : "") ||
+      "";
 
     summaries.push({
       key: group.key,
       environmentId: group.environmentId,
       rootThreadId: group.rootThreadId,
-      projectId: root?.projectId ?? group.children[0]?.projectId ?? null,
+      projectId,
+      projectName,
       title,
       isMission: hasChildren || isTaggedMission,
       childCount: group.children.length,
+      completedChildren,
       runningChildren,
       waitingChildren,
       rootStatus,
       updatedAtMs: latestMs,
+      childPreviews,
     });
   }
 
@@ -722,15 +934,18 @@ export function buildMissionGraph({
   const rootShell = shellsById.get(rootThreadId) ?? rootProj?.thread ?? null;
 
   const rootRuns = Array.isArray(rootProj?.runs) ? [...rootProj.runs] : [];
-  rootRuns.sort(
-    (a, b) =>
-      (parseIsoMs(a.createdAt ?? a.startedAt) ?? 0) -
-      (parseIsoMs(b.createdAt ?? b.startedAt) ?? 0),
-  );
+  rootRuns.sort((a, b) => {
+    const aOrd = typeof a?.ordinal === "number" ? a.ordinal : null;
+    const bOrd = typeof b?.ordinal === "number" ? b.ordinal : null;
+    if (aOrd !== null && bOrd !== null && aOrd !== bOrd) return aOrd - bOrd;
+    const aMs = parseIsoMs(a?.requestedAt ?? a?.createdAt ?? a?.startedAt) ?? 0;
+    const bMs = parseIsoMs(b?.requestedAt ?? b?.createdAt ?? b?.startedAt) ?? 0;
+    return aMs - bMs;
+  });
   const runOrderMap = new Map<string, number>();
   rootRuns.forEach((r, idx) => {
     const runKey = r?.id ?? r?.runId;
-    if (runKey) runOrderMap.set(runKey, idx);
+    if (runKey) runOrderMap.set(runKey, typeof r?.ordinal === "number" ? r.ordinal : idx);
   });
 
   const subagentByChildThreadId = new Map<string, MissionSubagentLike>();
@@ -770,7 +985,7 @@ export function buildMissionGraph({
     rootRawStatus,
     rootPendingKind && rootPendingKind !== "auth_refresh" ? rootPendingKind : null,
   );
-  const rootDetails = extractThreadTextDetails(rootProj, null);
+  const rootDetails = extractThreadTextDetails(rootProj, null, rootStatus);
   const rootCreatedMs = parseIsoMs(rootShell?.createdAt ?? rootProj?.thread?.createdAt);
   const rootEndMs = isNodeActive(rootStatus)
     ? nowMs
@@ -805,6 +1020,7 @@ export function buildMissionGraph({
     brief: rootDetails.brief,
     report: rootDetails.report,
     ticker: rootDetails.ticker,
+    liveAction: rootDetails.liveAction,
     childrenIds: [],
   };
   nodesById.set(rootThreadId, rootNode);
@@ -846,7 +1062,7 @@ export function buildMissionGraph({
       pendingKind && pendingKind !== "auth_refresh" ? pendingKind : null,
     );
 
-    const details = extractThreadTextDetails(childProj, sub);
+    const details = extractThreadTextDetails(childProj, sub, status);
     const startedMs =
       parseIsoMs(
         sub?.startedAt ?? sub?.createdAt ?? shell?.createdAt ?? childProj?.thread?.createdAt,
@@ -890,6 +1106,7 @@ export function buildMissionGraph({
       ticker:
         details.ticker ||
         (status === "running" ? "正在执行子任务…" : statusLabelZh(status, false)),
+      liveAction: details.liveAction,
       childrenIds: [],
     });
   }
@@ -897,7 +1114,7 @@ export function buildMissionGraph({
   for (const sub of inlineSubagents) {
     const inlineId = `inline:${sub.id ?? sub.subagentId ?? Math.random().toString(36).slice(2)}`;
     const status = normalizeNodeStatus(sub.status, null);
-    const details = extractThreadTextDetails(null, sub);
+    const details = extractThreadTextDetails(null, sub, status);
     const startedMs = parseIsoMs(sub.startedAt ?? sub.createdAt);
     const completedMs = isNodeActive(status)
       ? nowMs
@@ -926,6 +1143,7 @@ export function buildMissionGraph({
       brief: details.brief,
       report: details.report,
       ticker: details.ticker || statusLabelZh(status, false),
+      liveAction: details.liveAction,
       childrenIds: [],
     });
   }
@@ -956,6 +1174,15 @@ export function buildMissionGraph({
     curr.childrenIds.sort((aId, bId) => {
       const a = nodesById.get(aId);
       const b = nodesById.get(bId);
+      const aRun =
+        a?.parentRunId && runOrderMap.has(a.parentRunId)
+          ? (runOrderMap.get(a.parentRunId) ?? null)
+          : null;
+      const bRun =
+        b?.parentRunId && runOrderMap.has(b.parentRunId)
+          ? (runOrderMap.get(b.parentRunId) ?? null)
+          : null;
+      if (aRun !== null && bRun !== null && aRun !== bRun) return aRun - bRun;
       const aTime = a?.createdAtMs ?? Number.MAX_SAFE_INTEGER;
       const bTime = b?.createdAtMs ?? Number.MAX_SAFE_INTEGER;
       return aTime !== bTime ? aTime - bTime : aId.localeCompare(bId);
@@ -997,6 +1224,7 @@ export function buildMissionGraph({
       w = {
         waveIndex: node.waveIndex,
         label: `第 ${node.waveIndex} 波次 (Wave ${node.waveIndex})`,
+        startedAtMs: node.createdAtMs,
         nodes: [],
         completedCount: 0,
         runningCount: 0,
@@ -1004,6 +1232,12 @@ export function buildMissionGraph({
         failedCount: 0,
       };
       wavesMap.set(node.waveIndex, w);
+    }
+    if (
+      node.createdAtMs !== null &&
+      (w.startedAtMs === null || node.createdAtMs < w.startedAtMs)
+    ) {
+      w.startedAtMs = node.createdAtMs;
     }
     w.nodes.push(node);
     if (node.status === "completed") w.completedCount += 1;

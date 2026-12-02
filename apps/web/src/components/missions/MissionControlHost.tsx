@@ -25,6 +25,7 @@ import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import {
   buildCoordinatorPrompt,
   buildMissionGraph,
+  buildNodeLineage,
   buildPauseLoopPrompt,
   buildProgressPingPrompt,
   discoverMissionSummaries,
@@ -32,15 +33,20 @@ import {
   extractLatestCheckpointTurnCount,
   formatDurationMs,
   formatReviewDiffPreview,
+  formatShortTime,
   isNodeActive,
+  parseIsoMs,
+  splitReadableBlocks,
   type MissionGraph,
   type MissionNode,
   type MissionProjectionLike,
   type MissionShellLike,
+  type MissionSummary,
 } from "./missionLogic";
 
 const COMMAND_OPTS = { reportFailure: false, reportDefect: false } as const;
 const QUERY_OPTS = { reportFailure: false, reportDefect: false, refresh: true } as const;
+const DISCOVERY_QUERY_OPTS = { reportFailure: false, reportDefect: false, refresh: false } as const;
 
 function readRouteThreadParams(
   router: AppRouter,
@@ -163,11 +169,74 @@ function ChildProjectionWatcher({
   return null;
 }
 
-interface SvgEdgePath {
-  readonly key: string;
-  readonly dispatchD: string;
-  readonly reportD: string | null;
-  readonly status: MissionNode["status"];
+function RichTextBlocks({
+  text,
+  collapseLimit = 4,
+  resetKey,
+}: {
+  readonly text: string;
+  readonly collapseLimit?: number;
+  readonly resetKey: string;
+}) {
+  const blocks = useMemo(() => splitReadableBlocks(text), [text]);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [resetKey]);
+
+  if (blocks.length === 0) {
+    return (
+      <div className="t3m-rich-body">
+        <p className="t3m-rich-p">暂无内容。</p>
+      </div>
+    );
+  }
+
+  const shouldCollapse = !expanded && blocks.length > collapseLimit;
+  const shown = shouldCollapse ? blocks.slice(0, collapseLimit) : blocks;
+
+  return (
+    <div className="t3m-rich-body">
+      {shown.map((b, idx) => {
+        if (b.kind === "heading") {
+          return (
+            <div key={idx} className="t3m-rich-h">
+              {b.text}
+            </div>
+          );
+        }
+        if (b.kind === "bullet") {
+          return (
+            <div key={idx} className="t3m-rich-li">
+              {b.text}
+            </div>
+          );
+        }
+        if (b.kind === "code") {
+          return (
+            <pre key={idx} className="t3m-rich-code">
+              {b.text}
+            </pre>
+          );
+        }
+        return (
+          <p key={idx} className="t3m-rich-p">
+            {b.text}
+          </p>
+        );
+      })}
+      {blocks.length > collapseLimit ? (
+        <button
+          type="button"
+          className="t3m-expand-link"
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? "收起内容 ▴" : `展开全部（共 ${blocks.length} 段）▾`}
+        </button>
+      ) : null}
+    </div>
+  );
 }
 
 function renderNodeCard(
@@ -175,8 +244,17 @@ function renderNodeCard(
   selectedNodeId: string | null | undefined,
   onSelectNode: (id: string) => void,
   isCoord: boolean,
+  parentNode: MissionNode | null,
 ) {
   const active = isNodeActive(node.status);
+  const originLabel = isCoord
+    ? null
+    : parentNode && parentNode.kind !== "coordinator"
+      ? `↳ 来自 ${parentNode.title.slice(0, 16)}`
+      : node.kind === "fork"
+        ? "↳ 分支 Fork"
+        : "↳ 来自主会话";
+
   return (
     <button
       type="button"
@@ -196,9 +274,10 @@ function renderNodeCard(
           {node.statusLabel}
         </span>
       </div>
+      {originLabel ? <div className="t3m-parent-origin">{originLabel}</div> : null}
       <div className="t3m-card-title">{node.title}</div>
       {node.ticker ? (
-        <div className="t3m-card-ticker" title={node.ticker}>
+        <div className="t3m-card-summary" data-live={String(active)} title={node.ticker}>
           {node.ticker}
         </div>
       ) : null}
@@ -215,151 +294,131 @@ function renderNodeCard(
   );
 }
 
-function TopologyCanvas({
+function WaveSwimlaneTopology({
   graph,
   waveFilter,
   selectedNodeId,
   onSelectNode,
+  nowTick,
 }: {
   readonly graph: MissionGraph;
   readonly waveFilter: "all" | number;
   readonly selectedNodeId: string | null | undefined;
   readonly onSelectNode: (id: string) => void;
+  readonly nowTick: number;
 }) {
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const [svgPaths, setSvgPaths] = useState<SvgEdgePath[]>([]);
-
-  const visibleChildren = useMemo(() => {
-    if (waveFilter === "all") return graph.allChildren;
-    return graph.allChildren.filter((n) => n.waveIndex === waveFilter);
-  }, [graph.allChildren, waveFilter]);
-
-  const depthGroups = useMemo(() => {
-    const byDepth = new Map<number, MissionNode[]>();
-    for (const child of visibleChildren) {
-      const d = Math.max(1, child.depth || 1);
-      const list = byDepth.get(d) ?? [];
-      list.push(child);
-      byDepth.set(d, list);
-    }
-    return [...byDepth.entries()].sort((a, b) => a[0] - b[0]);
-  }, [visibleChildren]);
-
-  const recomputeEdges = useCallback(() => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    const stageRect = stage.getBoundingClientRect();
-    if (stageRect.width === 0) return;
-
-    const cardRects = new Map<string, { cx: number; top: number; bottom: number }>();
-    stage.querySelectorAll("[data-t3m-node-id]").forEach((el) => {
-      const id = el.getAttribute("data-t3m-node-id");
-      if (!id) return;
-      const r = el.getBoundingClientRect();
-      cardRects.set(id, {
-        cx: r.left - stageRect.left + r.width / 2,
-        top: r.top - stageRect.top,
-        bottom: r.bottom - stageRect.top,
-      });
-    });
-
-    const nextPaths: SvgEdgePath[] = [];
-    for (const edge of graph.edges) {
-      const src = cardRects.get(edge.sourceId);
-      const dst = cardRects.get(edge.targetId);
-      if (!src || !dst) continue;
-      const x1 = src.cx;
-      const y1 = src.bottom;
-      const x2 = dst.cx;
-      const y2 = dst.top;
-      const midY = y1 + (y2 - y1) * 0.52;
-      nextPaths.push({
-        key: `${edge.sourceId}->${edge.targetId}`,
-        dispatchD: `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`,
-        reportD: edge.hasReport
-          ? `M ${x2 + 6} ${y2} C ${x2 + 6} ${midY}, ${x1 + 6} ${midY}, ${x1 + 6} ${y1}`
-          : null,
-        status: edge.status,
-      });
-    }
-    setSvgPaths(nextPaths);
-  }, [graph.edges]);
-
-  useEffect(() => {
-    const raf = requestAnimationFrame(recomputeEdges);
-    const stage = stageRef.current;
-    if (!stage || typeof ResizeObserver !== "function") {
-      return () => cancelAnimationFrame(raf);
-    }
-    const ro = new ResizeObserver(() => recomputeEdges());
-    ro.observe(stage);
-    window.addEventListener("resize", recomputeEdges);
-    return () => {
-      cancelAnimationFrame(raf);
-      ro.disconnect();
-      window.removeEventListener("resize", recomputeEdges);
-    };
-  }, [recomputeEdges, visibleChildren.length, waveFilter]);
-
   const root = graph.rootNode;
+  const visibleWaves = useMemo(() => {
+    if (waveFilter === "all") return graph.waves;
+    return graph.waves.filter((w) => w.waveIndex === waveFilter);
+  }, [graph.waves, waveFilter]);
 
   return (
-    <div className="t3m-topo-stage" ref={stageRef}>
-      <svg className="t3m-svg-layer" aria-hidden="true">
-        {svgPaths.map((p) => (
-          <React.Fragment key={p.key}>
-            <path
-              d={p.dispatchD}
-              fill="none"
-              stroke="var(--primary, #6366f1)"
-              strokeWidth={1.75}
-              opacity={0.68}
-            />
-            {p.reportD ? (
-              <path
-                className="t3m-edge-report"
-                d={p.reportD}
-                fill="none"
-                stroke={
-                  p.status === "waiting_input" || p.status === "waiting_approval"
-                    ? "var(--warning, #f59e0b)"
-                    : p.status === "failed"
-                      ? "var(--destructive, #ef4444)"
-                      : "var(--success, #22c55e)"
-                }
-                strokeWidth={1.65}
-              />
-            ) : null}
-          </React.Fragment>
-        ))}
-      </svg>
-
-      <div className="t3m-level-row">
-        <div className="t3m-coord-center">
-          {renderNodeCard(root, selectedNodeId, onSelectNode, true)}
-        </div>
+    <div className="t3m-topo-stage">
+      <div className="t3m-coord-center">
+        {renderNodeCard(root, selectedNodeId, onSelectNode, true, null)}
       </div>
 
-      {depthGroups.length === 0 ? (
+      {visibleWaves.length === 0 ? (
         <div className="t3m-planned-strip" style={{ textAlign: "center" }}>
           <span style={{ fontSize: "12.5px", color: "var(--muted-foreground)" }}>
             {isNodeActive(root.status)
               ? "主会话正在拆解任务并准备派发第一波子会话…"
-              : "当前主会话尚未派生子会话。可点击右上角「催办汇总 / 推进」或「+ 新建自动化大任务」启动多子会话并行编排。"}
+              : "该主会话暂无拆分出的子会话。可点击顶部「+ 新建自动化大任务」或从左侧「已拆分任务」切换查看历史多子会话任务。"}
           </span>
         </div>
       ) : (
-        depthGroups.map(([depth, nodes]) => (
-          <div className="t3m-level-row" key={`depth-${depth}`}>
-            <div className="t3m-level-label">
-              {depth === 1 ? "并行子会话层 (Subagents)" : `第 ${depth} 级派生子会话`}
-              <span>· 共 {nodes.length} 个节点</span>
-            </div>
-            <div className="t3m-cards-grid">
-              {nodes.map((node) => renderNodeCard(node, selectedNodeId, onSelectNode, false))}
-            </div>
-          </div>
-        ))
+        visibleWaves.map((wave, idx) => {
+          const waveStatus =
+            wave.runningCount > 0
+              ? "running"
+              : wave.waitingCount > 0
+                ? "waiting_input"
+                : wave.failedCount > 0
+                  ? "failed"
+                  : "completed";
+          const waveSummaryLabel =
+            wave.runningCount > 0
+              ? `${wave.runningCount} 执行中 · ${wave.completedCount}/${wave.nodes.length} 已完成`
+              : wave.waitingCount > 0
+                ? `${wave.waitingCount} 待拍板 · ${wave.completedCount}/${wave.nodes.length} 已完成`
+                : `${wave.completedCount}/${wave.nodes.length} 已汇报闭环`;
+
+          const directInWave = wave.nodes.filter((n) => (n.depth || 1) === 1);
+          const nestedInWave = wave.nodes.filter((n) => (n.depth || 1) > 1);
+          const timeLabel = wave.startedAtMs ? formatShortTime(wave.startedAtMs, nowTick) : "";
+
+          return (
+            <React.Fragment key={`wave-lane-${wave.waveIndex}`}>
+              <div className="t3m-flow-connector" aria-hidden="true">
+                <div className="t3m-flow-stem" />
+                <span className="t3m-flow-badge">
+                  {idx === 0
+                    ? `↓ 主会话拆解派发 · ${wave.nodes.length} 个并行子会话`
+                    : `↓ 汇总验收后推进至第 ${wave.waveIndex} 波次`}
+                </span>
+                <div className="t3m-flow-stem" />
+              </div>
+
+              <div className="t3m-wave-lane" data-wave={String(wave.waveIndex)}>
+                <div className="t3m-wave-lane-head">
+                  <div className="t3m-wave-lane-title">
+                    <span className="t3m-wave-tag">Wave {wave.waveIndex}</span>
+                    <span>
+                      第 {wave.waveIndex} 波次 · 共 {wave.nodes.length} 个子会话
+                    </span>
+                    {timeLabel ? (
+                      <span
+                        style={{
+                          fontSize: "11px",
+                          color: "var(--muted-foreground)",
+                          fontWeight: 400,
+                        }}
+                      >
+                        派发于 {timeLabel}
+                      </span>
+                    ) : null}
+                  </div>
+                  <span className="t3m-pill" data-status={waveStatus}>
+                    {waveSummaryLabel}
+                  </span>
+                </div>
+
+                <div className="t3m-cards-grid">
+                  {(directInWave.length > 0 ? directInWave : wave.nodes).map((node) =>
+                    renderNodeCard(
+                      node,
+                      selectedNodeId,
+                      onSelectNode,
+                      false,
+                      (node.parentThreadId ? graph.nodesById.get(node.parentThreadId) : null) ?? root,
+                    ),
+                  )}
+                </div>
+
+                {nestedInWave.length > 0 ? (
+                  <div className="t3m-nested-group">
+                    <div className="t3m-level-label">
+                      ↳ 嵌套派生子会话（第 2+ 级 · 共 {nestedInWave.length} 个）
+                    </div>
+                    <div className="t3m-cards-grid">
+                      {nestedInWave.map((node) =>
+                        renderNodeCard(
+                          node,
+                          selectedNodeId,
+                          onSelectNode,
+                          false,
+                          (node.parentThreadId ? graph.nodesById.get(node.parentThreadId) : null) ??
+                            root,
+                        ),
+                      )}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </React.Fragment>
+          );
+        })
       )}
 
       {graph.plannedWaves.length > 0 ? (
@@ -381,59 +440,6 @@ function TopologyCanvas({
           ))}
         </div>
       ) : null}
-    </div>
-  );
-}
-
-function WaveTimelineView({
-  graph,
-  selectedNodeId,
-  onSelectNode,
-}: {
-  readonly graph: MissionGraph;
-  readonly selectedNodeId: string | null | undefined;
-  readonly onSelectNode: (id: string) => void;
-}) {
-  if (graph.waves.length === 0) {
-    return (
-      <div className="t3m-empty">
-        <p style={{ color: "var(--muted-foreground)", fontSize: "13px" }}>
-          暂无已派发的子会话波次记录。
-        </p>
-      </div>
-    );
-  }
-  return (
-    <div className="t3m-wave-list">
-      {graph.waves.map((wave) => {
-        const waveStatus =
-          wave.runningCount > 0
-            ? "running"
-            : wave.waitingCount > 0
-              ? "waiting_input"
-              : wave.failedCount > 0
-                ? "failed"
-                : "completed";
-        const waveSummaryLabel =
-          wave.runningCount > 0
-            ? `${wave.runningCount} 运行中 · ${wave.completedCount}/${wave.nodes.length} 完成`
-            : wave.waitingCount > 0
-              ? `${wave.waitingCount} 待拍板 · ${wave.completedCount}/${wave.nodes.length} 完成`
-              : `${wave.completedCount}/${wave.nodes.length} 已汇报闭环`;
-        return (
-          <div key={`wave-${wave.waveIndex}`} className="t3m-wave-card">
-            <div className="t3m-wave-head">
-              <strong style={{ fontSize: "13.5px" }}>{wave.label}</strong>
-              <span className="t3m-pill" data-status={waveStatus}>
-                {waveSummaryLabel}
-              </span>
-            </div>
-            <div className="t3m-cards-grid">
-              {wave.nodes.map((n) => renderNodeCard(n, selectedNodeId, onSelectNode, false))}
-            </div>
-          </div>
-        );
-      })}
     </div>
   );
 }
@@ -660,17 +666,25 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
   const interruptTurnCmd = useAtomCommand(threadEnvironment.interruptTurn, COMMAND_OPTS);
   const forceStopCmd = useAtomCommand(orchestrationEnvironment.forceStopThread, COMMAND_OPTS);
   const runThreadFamily = useAtomQueryRunner(orchestrationEnvironment.threadFamily, QUERY_OPTS);
+  const runDiscoveryFamily = useAtomQueryRunner(
+    orchestrationEnvironment.threadFamily,
+    DISCOVERY_QUERY_OPTS,
+  );
   const runThreadTitles = useAtomQueryRunner(orchestrationEnvironment.threadTitles, QUERY_OPTS);
   const runFullDiff = useAtomQueryRunner(orchestrationEnvironment.fullThreadDiff, QUERY_OPTS);
   const runDiffPreview = useAtomQueryRunner(reviewEnvironment.diffPreview, QUERY_OPTS);
 
   const [isOpen, setIsOpen] = useState(false);
   const [showNewModal, setShowNewModal] = useState(false);
+  const [navCollapsed, setNavCollapsed] = useState(false);
+  const [navTab, setNavTab] = useState<"split" | "all">("split");
+  const [navSearch, setNavSearch] = useState("");
+  const [scanningHistory, setScanningHistory] = useState(false);
   const [selectedMissionKey, setSelectedMissionKey] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<"topo" | "waves">("topo");
   const [waveFilter, setWaveFilter] = useState<"all" | number>("all");
   const [familyThreads, setFamilyThreads] = useState<MissionShellLike[]>([]);
+  const [discoveredFamilyThreads, setDiscoveredFamilyThreads] = useState<MissionShellLike[]>([]);
   const [titlesById, setTitlesById] = useState<Record<string, string>>({});
   const [streamedChildProjs, setStreamedChildProjs] = useState<Map<string, MissionProjectionLike>>(
     () => new Map(),
@@ -681,6 +695,15 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
   const [feedbackBanner, setFeedbackBanner] = useState("");
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [routeParams, setRouteParams] = useState(() => readRouteThreadParams(router));
+  const scannedRootKeysRef = useRef<Set<string>>(new Set());
+
+  const projectsById = useMemo(() => {
+    const map = new Map<string, ProjectOption>();
+    for (const p of projects) {
+      if (p?.id) map.set(p.id, p);
+    }
+    return map;
+  }, [projects]);
 
   const lastPathnameRef = useRef(router?.state?.location?.pathname ?? "");
   useEffect(() => {
@@ -715,10 +738,105 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [showNewModal]);
 
-  const missions = useMemo(
-    () => discoverMissionSummaries(allShells, familyThreads),
-    [allShells, familyThreads],
+  useEffect(() => {
+    if (!isOpen || allShells.length === 0) return undefined;
+    let cancelled = false;
+
+    const candidateRoots: Array<{
+      key: string;
+      environmentId: string;
+      threadId: string;
+      updatedMs: number;
+    }> = [];
+    for (const s of allShells) {
+      if (!s?.id || !s.environmentId) continue;
+      if (s.lineage?.parentThreadId && s.lineage.parentThreadId !== s.id) continue;
+      const key = `${s.environmentId}:${s.id}`;
+      if (scannedRootKeysRef.current.has(key)) continue;
+      candidateRoots.push({
+        key,
+        environmentId: s.environmentId,
+        threadId: s.id,
+        updatedMs: parseIsoMs(s.updatedAt ?? s.createdAt) ?? 0,
+      });
+    }
+    candidateRoots.sort((a, b) => b.updatedMs - a.updatedMs);
+    const batch = candidateRoots.slice(0, 80);
+    if (batch.length === 0) return undefined;
+
+    setScanningHistory(true);
+    void (async () => {
+      const found: MissionShellLike[] = [];
+      const concurrency = 5;
+      let cursor = 0;
+
+      const worker = async () => {
+        while (!cancelled && cursor < batch.length) {
+          const item = batch[cursor++];
+          if (!item) break;
+          scannedRootKeysRef.current.add(item.key);
+          try {
+            const res = await runDiscoveryFamily({
+              environmentId: EnvironmentId.make(item.environmentId),
+              input: { threadId: ThreadId.make(item.threadId) },
+            });
+            if (
+              res?._tag === "Success" &&
+              Array.isArray(res.value?.threads) &&
+              res.value.threads.length > 1
+            ) {
+              for (const t of res.value.threads as unknown as MissionShellLike[]) {
+                found.push({ ...t, environmentId: t.environmentId ?? item.environmentId });
+              }
+            }
+          } catch {
+            // Ignore transient RPC failures during background scan.
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, batch.length) }, worker));
+      if (!cancelled) {
+        if (found.length > 0) {
+          setDiscoveredFamilyThreads((prev) => {
+            const merged = new Map<string, MissionShellLike>();
+            for (const t of [...prev, ...found]) {
+              if (t?.id) merged.set(`${t.environmentId ?? "local"}:${t.id}`, t);
+            }
+            return [...merged.values()];
+          });
+        }
+        setScanningHistory(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, allShells, runDiscoveryFamily]);
+
+  const combinedExtraFamily = useMemo(
+    () => [...discoveredFamilyThreads, ...familyThreads],
+    [discoveredFamilyThreads, familyThreads],
   );
+
+  const missions = useMemo(
+    () => discoverMissionSummaries(allShells, combinedExtraFamily, projectsById),
+    [allShells, combinedExtraFamily, projectsById],
+  );
+
+  const splitMissions = useMemo(() => missions.filter((m) => m.isMission), [missions]);
+
+  const filteredNavMissions = useMemo(() => {
+    const base = navTab === "split" ? splitMissions : missions;
+    const q = navSearch.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((m) => {
+      if (m.title.toLowerCase().includes(q)) return true;
+      if (m.projectName && m.projectName.toLowerCase().includes(q)) return true;
+      return m.childPreviews.some((c) => c.title.toLowerCase().includes(q));
+    });
+  }, [navTab, splitMissions, missions, navSearch]);
 
   const globalActiveStats = useMemo(() => {
     let running = 0;
@@ -759,9 +877,8 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
       if (exact) return exact;
     }
     if (routeMission?.isMission) return routeMission;
-    const firstMission = missions.find((m) => m.isMission);
-    return firstMission ?? routeMission ?? missions[0] ?? null;
-  }, [selectedMissionKey, missions, routeMission]);
+    return splitMissions[0] ?? routeMission ?? missions[0] ?? null;
+  }, [selectedMissionKey, missions, splitMissions, routeMission]);
 
   const rootRef = useMemo<ScopedThreadRef | null>(
     () =>
@@ -807,9 +924,17 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
           input: { threadId: rootId },
         });
         if (!cancelled && res?._tag === "Success" && Array.isArray(res.value?.threads)) {
-          const loaded = res.value.threads as unknown as MissionShellLike[];
+          const loaded: MissionShellLike[] = (
+            res.value.threads as unknown as MissionShellLike[]
+          ).map((t) => ({
+            ...t,
+            environmentId: t.environmentId ?? activeMission.environmentId ?? null,
+          }));
           setFamilyThreads(loaded);
-          const ids = loaded.map((t) => t.id).filter(Boolean).map((id) => ThreadId.make(id));
+          const ids = loaded
+            .map((t) => t.id)
+            .filter(Boolean)
+            .map((id) => ThreadId.make(id));
           if (ids.length > 0) {
             const titleRes = await runThreadTitles({
               environmentId: envId,
@@ -857,7 +982,7 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
   const missionFamilyShells = useMemo(() => {
     if (!activeMission) return [];
     const byId = new Map<string, MissionShellLike>();
-    for (const s of allShells) {
+    for (const s of [...allShells, ...discoveredFamilyThreads]) {
       if (
         s.environmentId === activeMission.environmentId &&
         (s.id === activeMission.rootThreadId ||
@@ -871,7 +996,7 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
       if (f?.id) byId.set(f.id, { ...byId.get(f.id), ...f });
     }
     return [...byId.values()];
-  }, [activeMission, allShells, familyThreads]);
+  }, [activeMission, allShells, discoveredFamilyThreads, familyThreads]);
 
   const projectionsMap = useMemo(() => {
     const map = new Map<string, MissionProjectionLike>(streamedChildProjs);
@@ -927,6 +1052,21 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
   const selectedNode =
     (graph && selectedNodeId && graph.nodesById.get(selectedNodeId)) || graph?.rootNode || null;
 
+  const selectedLineage = useMemo(
+    () => (graph && selectedNode ? buildNodeLineage(selectedNode.id, graph.nodesById) : []),
+    [graph, selectedNode?.id],
+  );
+
+  const selectedDirectChildren = useMemo(
+    () =>
+      graph && selectedNode
+        ? selectedNode.childrenIds
+            .map((id) => graph.nodesById.get(id))
+            .filter((n): n is MissionNode => n !== undefined)
+        : [],
+    [graph, selectedNode],
+  );
+
   const watchedChildIds = useMemo(() => {
     if (!isOpen || !graph) return [];
     const sorted = [...graph.allChildren]
@@ -959,6 +1099,12 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
       setSelectedNodeId(routeMission.currentThreadId || routeMission.rootThreadId);
     }
     setIsOpen(true);
+  };
+
+  const handleSelectMissionFromNav = (mission: MissionSummary, focusNodeId?: string) => {
+    setSelectedMissionKey(mission.key);
+    setSelectedNodeId(focusNodeId || mission.rootThreadId);
+    setWaveFilter("all");
   };
 
   const handleJumpToThread = (node: MissionNode) => {
@@ -1295,22 +1441,15 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
             <div className="t3m-titlebar-spacer" aria-hidden="true" />
             <div className="t3m-topbar">
               <div className="t3m-topbar-left">
+                <button
+                  type="button"
+                  className="t3m-btn"
+                  onClick={() => setNavCollapsed((v) => !v)}
+                  title={navCollapsed ? "展开左侧历史编排列表" : "收起左侧历史编排列表"}
+                >
+                  {navCollapsed ? "☰ 历史任务" : "◧ 收起列表"}
+                </button>
                 <h1 className="t3m-page-title">◈ 主子会话编排指挥台</h1>
-                {missions.length > 0 ? (
-                  <select
-                    className="t3m-select"
-                    aria-label="选择主会话大任务"
-                    value={activeMission?.key ?? ""}
-                    onChange={(e) => setSelectedMissionKey(e.target.value)}
-                  >
-                    {missions.map((m) => (
-                      <option key={m.key} value={m.key}>
-                        {m.childCount > 0 ? `[${m.childCount}子会话] ` : ""}
-                        {m.title}
-                      </option>
-                    ))}
-                  </select>
-                ) : null}
                 {feedbackBanner ? <span className="t3m-toast">{feedbackBanner}</span> : null}
               </div>
               <div className="t3m-topbar-actions">
@@ -1361,291 +1500,465 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
               </div>
             </div>
 
-            {!graph ? (
-              <div className="t3m-empty">
-                <h2 style={{ margin: 0, fontSize: "17px" }}>开启你的第一个主从自动化编排任务</h2>
-                <p
-                  style={{
-                    margin: 0,
-                    fontSize: "13px",
-                    color: "var(--muted-foreground)",
-                    lineHeight: 1.6,
-                  }}
-                >
-                  创建一个大任务后，主会话会自动将目标拆分为多个波次，并发拉起独立 Worktree
-                  子会话编码、收集阶段汇报并循环派发后续任务，直到全部完成。
-                </p>
-                <button
-                  type="button"
-                  className="t3m-btn t3m-btn-primary"
-                  onClick={() => setShowNewModal(true)}
-                >
-                  + 立即创建自动化大任务
-                </button>
-              </div>
-            ) : (
-              <>
-                <div className="t3m-summary">
-                  <div className="t3m-summary-row">
-                    <div className="t3m-mission-heading">
-                      <span className="t3m-pill" data-status={graph.rootNode.status}>
-                        {isNodeActive(graph.rootNode.status) ? (
-                          <span className="t3m-dot t3m-dot-pulse" />
-                        ) : null}
-                        主会话 · {graph.rootNode.statusLabel}
-                      </span>
-                      <h2 className="t3m-mission-name">{graph.rootNode.title}</h2>
+            <div className="t3m-workspace-grid" data-nav-collapsed={String(navCollapsed)}>
+              {!navCollapsed ? (
+                <aside className="t3m-nav-pane" data-testid="t3-custom-missions-nav-pane">
+                  <div className="t3m-nav-header">
+                    <div className="t3m-nav-tabs">
+                      <button
+                        type="button"
+                        className="t3m-nav-tab"
+                        data-active={String(navTab === "split")}
+                        onClick={() => setNavTab("split")}
+                      >
+                        已拆分任务 ({splitMissions.length})
+                      </button>
+                      <button
+                        type="button"
+                        className="t3m-nav-tab"
+                        data-active={String(navTab === "all")}
+                        onClick={() => setNavTab("all")}
+                      >
+                        全部会话 ({missions.length})
+                      </button>
                     </div>
-                    <span
-                      style={{
-                        fontSize: "12px",
-                        color: "var(--muted-foreground)",
-                        fontFamily: "var(--font-mono)",
-                      }}
-                    >
-                      已执行 {graph.stats.waveCount} 波次
-                      {graph.rootNode.elapsedMs !== null
-                        ? ` · 耗时 ${formatDurationMs(graph.rootNode.elapsedMs)}`
-                        : ""}
-                    </span>
+                    <input
+                      className="t3m-nav-search"
+                      placeholder="搜索主会话、子会话或项目…"
+                      value={navSearch}
+                      onChange={(e) => setNavSearch(e.target.value)}
+                    />
+                    <div className="t3m-nav-status-hint">
+                      <span>
+                        {scanningHistory
+                          ? "正在检索历史父子会话…"
+                          : navTab === "split"
+                            ? "仅显示含子会话的拆解任务"
+                            : "含普通独立会话"}
+                      </span>
+                    </div>
                   </div>
-                  <div className="t3m-progress-meta">
-                    <span>
-                      子会话进度：{graph.stats.completedCount} 已汇报完成 ·{" "}
-                      {graph.stats.runningCount} 执行中 · {graph.stats.waitingCount} 待决策
-                      {graph.stats.failedCount > 0 ? ` · ${graph.stats.failedCount} 失败` : ""}
-                      {graph.stats.plannedTaskCount > 0
-                        ? ` · ${graph.stats.plannedTaskCount} 待解锁`
-                        : ""}
-                    </span>
-                    {graph.boardPlan?.summary ? (
-                      <span>当前阶段：{graph.boardPlan.summary}</span>
-                    ) : null}
-                  </div>
-                  <div className="t3m-progress-track">
-                    <div className="t3m-progress-seg-done" style={{ width: `${donePct}%` }} />
-                    <div className="t3m-progress-seg-active" style={{ width: `${activePct}%` }} />
-                    <div className="t3m-progress-seg-wait" style={{ width: `${waitPct}%` }} />
-                  </div>
-                </div>
-
-                <div className="t3m-body">
-                  <div className="t3m-canvas-pane">
-                    <div className="t3m-canvas-toolbar">
+                  <div className="t3m-nav-list">
+                    {filteredNavMissions.length === 0 ? (
                       <div
                         style={{
-                          display: "flex",
-                          gap: "8px",
-                          alignItems: "center",
-                          flexWrap: "wrap",
+                          padding: "20px 10px",
+                          textAlign: "center",
+                          fontSize: "12px",
+                          color: "var(--muted-foreground)",
                         }}
                       >
-                        <div className="t3m-segmented">
-                          <button
-                            type="button"
-                            className="t3m-seg-btn"
-                            data-active={String(viewMode === "topo")}
-                            onClick={() => setViewMode("topo")}
+                        {navSearch.trim()
+                          ? "没有匹配的会话。"
+                          : navTab === "split"
+                            ? "暂无包含子会话的拆分任务。"
+                            : "暂无历史会话。"}
+                      </div>
+                    ) : (
+                      filteredNavMissions.map((m) => {
+                        const isSelected = activeMission?.key === m.key;
+                        const timeLabel = formatShortTime(m.updatedAtMs, nowTick);
+                        return (
+                          <div
+                            key={m.key}
+                            className="t3m-nav-item"
+                            data-selected={String(isSelected)}
                           >
-                            主子拓扑树
-                          </button>
-                          <button
-                            type="button"
-                            className="t3m-seg-btn"
-                            data-active={String(viewMode === "waves")}
-                            onClick={() => setViewMode("waves")}
-                          >
-                            波次循环流 ({graph.waves.length})
-                          </button>
-                        </div>
-                        {viewMode === "topo" && graph.waves.length > 1 ? (
-                          <div className="t3m-segmented">
                             <button
                               type="button"
-                              className="t3m-seg-btn"
-                              data-active={String(waveFilter === "all")}
-                              onClick={() => setWaveFilter("all")}
+                              className="t3m-nav-item-head"
+                              onClick={() => handleSelectMissionFromNav(m)}
                             >
-                              全部波次
+                              <div className="t3m-nav-item-top">
+                                {m.projectName ? (
+                                  <span className="t3m-nav-project">{m.projectName}</span>
+                                ) : (
+                                  <span>主会话</span>
+                                )}
+                                <span>{timeLabel}</span>
+                              </div>
+                              <div className="t3m-nav-item-title">{m.title}</div>
+                              <div className="t3m-nav-item-meta">
+                                {m.childCount > 0 ? (
+                                  <span className="t3m-nav-split-badge">
+                                    拆出 {m.childCount} 个子会话
+                                  </span>
+                                ) : (
+                                  <span>单会话（未拆子任务）</span>
+                                )}
+                                {m.runningChildren > 0 ? (
+                                  <span
+                                    style={{ color: "var(--info, #3b82f6)", fontWeight: 600 }}
+                                  >
+                                    {m.runningChildren} 执行中
+                                  </span>
+                                ) : m.childCount > 0 ? (
+                                  <span>
+                                    {m.completedChildren}/{m.childCount} 完成
+                                  </span>
+                                ) : null}
+                              </div>
                             </button>
-                            {graph.waves.map((w) => (
-                              <button
-                                key={w.waveIndex}
-                                type="button"
-                                className="t3m-seg-btn"
-                                data-active={String(waveFilter === w.waveIndex)}
-                                onClick={() => setWaveFilter(w.waveIndex)}
-                              >
-                                W{w.waveIndex}
-                              </button>
-                            ))}
-                          </div>
-                        ) : null}
-                      </div>
-                      <div className="t3m-legend">
-                        <span>
-                          <span className="t3m-legend-line" />
-                          拆解派发
-                        </span>
-                        <span>
-                          <span className="t3m-legend-dash" />
-                          子会话汇报
-                        </span>
-                      </div>
-                    </div>
-                    <div className="t3m-canvas-scroll">
-                      {viewMode === "topo" ? (
-                        <TopologyCanvas
-                          graph={graph}
-                          waveFilter={waveFilter}
-                          selectedNodeId={selectedNode?.id}
-                          onSelectNode={setSelectedNodeId}
-                        />
-                      ) : (
-                        <WaveTimelineView
-                          graph={graph}
-                          selectedNodeId={selectedNode?.id}
-                          onSelectNode={setSelectedNodeId}
-                        />
-                      )}
-                    </div>
-                  </div>
-
-                  {selectedNode ? (
-                    <div className="t3m-inspector">
-                      <div className="t3m-insp-header">
-                        <div
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            gap: "8px",
-                          }}
-                        >
-                          <span className="t3m-card-role">{selectedNode.roleLabel}</span>
-                          <span className="t3m-pill" data-status={selectedNode.status}>
-                            {selectedNode.statusLabel}
-                          </span>
-                        </div>
-                        <h3 style={{ margin: 0, fontSize: "14.5px", fontWeight: 650 }}>
-                          {selectedNode.title}
-                        </h3>
-                        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                          {selectedNode.threadId ? (
-                            <button
-                              type="button"
-                              className="t3m-btn t3m-btn-primary"
-                              onClick={() => handleJumpToThread(selectedNode)}
-                            >
-                              进入完整对话 ↗
-                            </button>
-                          ) : null}
-                          {selectedNode.threadId ? (
-                            <button
-                              type="button"
-                              className="t3m-btn"
-                              onClick={() => void handleLoadDiff()}
-                              disabled={diffLoading}
-                            >
-                              {diffLoading ? "读取 Diff…" : "查看改动 Diff"}
-                            </button>
-                          ) : null}
-                          {selectedNode.threadId && isNodeActive(selectedNode.status) ? (
-                            <button
-                              type="button"
-                              className="t3m-btn t3m-btn-danger"
-                              onClick={() => void handleStopNode(selectedNode)}
-                            >
-                              中止此节点
-                            </button>
-                          ) : null}
-                        </div>
-                      </div>
-
-                      <div className="t3m-insp-scroll">
-                        <div className="t3m-panel-block">
-                          <div className="t3m-panel-label">
-                            <span>
-                              {selectedNode.kind === "coordinator"
-                                ? "原始大任务目标 (Mission Goal)"
-                                : "主会话派发指令 (Dispatched Brief)"}
-                            </span>
-                            {selectedNode.branch ? <code>{selectedNode.branch}</code> : null}
-                          </div>
-                          <pre className="t3m-pre">{selectedNode.brief}</pre>
-                        </div>
-
-                        <div className="t3m-panel-block">
-                          <div className="t3m-panel-label">
-                            <span>
-                              {selectedNode.kind === "coordinator"
-                                ? "主会话最新调度汇总"
-                                : "向主会话汇报结果 / 最新输出"}
-                            </span>
-                            {selectedNode.elapsedMs !== null ? (
-                              <span>{formatDurationMs(selectedNode.elapsedMs)}</span>
+                            {isSelected && m.childPreviews.length > 0 ? (
+                              <div className="t3m-nav-children">
+                                {m.childPreviews.map((child) => (
+                                  <button
+                                    key={child.id}
+                                    type="button"
+                                    className="t3m-nav-child-btn"
+                                    data-selected={String(selectedNode?.id === child.id)}
+                                    style={child.isNested ? { paddingLeft: "18px" } : undefined}
+                                    onClick={() => handleSelectMissionFromNav(m, child.id)}
+                                    title={child.title}
+                                  >
+                                    <span style={{ opacity: 0.55 }}>└</span>
+                                    <span
+                                      className={`t3m-dot${isNodeActive(child.status) ? " t3m-dot-pulse" : ""}`}
+                                      data-status={child.status}
+                                    />
+                                    <span className="t3m-nav-child-label">{child.title}</span>
+                                  </button>
+                                ))}
+                              </div>
                             ) : null}
                           </div>
-                          <pre className="t3m-pre">
-                            {selectedNode.report ||
-                              (isNodeActive(selectedNode.status)
-                                ? `正在执行中：${selectedNode.ticker || "等待阶段结果汇报…"}`
-                                : "暂无汇报文本。")}
-                          </pre>
-                        </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </aside>
+              ) : null}
 
-                        {diffText !== null ? (
-                          <div className="t3m-panel-block">
-                            <div className="t3m-panel-label">
-                              <span>工作区 Git Diff</span>
-                              <button
-                                type="button"
-                                className="t3m-btn t3m-btn-ghost"
-                                style={{ height: "22px", padding: "0 6px" }}
-                                onClick={() => setDiffText(null)}
-                              >
-                                收起
-                              </button>
-                            </div>
-                            <pre className="t3m-pre t3m-pre-mono">{diffText}</pre>
-                          </div>
+              <div className="t3m-main-column">
+                {!graph ? (
+                  <div className="t3m-empty">
+                    <h2 style={{ margin: 0, fontSize: "17px" }}>
+                      开启你的第一个主从自动化编排任务
+                    </h2>
+                    <p
+                      style={{
+                        margin: 0,
+                        fontSize: "13px",
+                        color: "var(--muted-foreground)",
+                        lineHeight: 1.6,
+                      }}
+                    >
+                      创建一个大任务后，主会话会自动将目标拆分为多个波次，并发拉起独立 Worktree
+                      子会话编码、收集阶段汇报并循环派发后续任务，直到全部完成。
+                    </p>
+                    <button
+                      type="button"
+                      className="t3m-btn t3m-btn-primary"
+                      onClick={() => setShowNewModal(true)}
+                    >
+                      + 立即创建自动化大任务
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="t3m-summary">
+                      <div className="t3m-summary-row">
+                        <div className="t3m-mission-heading">
+                          <span className="t3m-pill" data-status={graph.rootNode.status}>
+                            {isNodeActive(graph.rootNode.status) ? (
+                              <span className="t3m-dot t3m-dot-pulse" />
+                            ) : null}
+                            主会话 · {graph.rootNode.statusLabel}
+                          </span>
+                          <h2 className="t3m-mission-name">{graph.rootNode.title}</h2>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: "12px",
+                            color: "var(--muted-foreground)",
+                            fontFamily: "var(--font-mono)",
+                          }}
+                        >
+                          共 {graph.stats.waveCount} 波次 · {graph.stats.totalChildren} 个子会话
+                          {graph.rootNode.elapsedMs !== null
+                            ? ` · 耗时 ${formatDurationMs(graph.rootNode.elapsedMs)}`
+                            : ""}
+                        </span>
+                      </div>
+                      <div className="t3m-progress-meta">
+                        <span>
+                          子会话进度：{graph.stats.completedCount} 已汇报完成 ·{" "}
+                          {graph.stats.runningCount} 执行中 · {graph.stats.waitingCount} 待决策
+                          {graph.stats.failedCount > 0 ? ` · ${graph.stats.failedCount} 失败` : ""}
+                          {graph.stats.plannedTaskCount > 0
+                            ? ` · ${graph.stats.plannedTaskCount} 待解锁`
+                            : ""}
+                        </span>
+                        {graph.boardPlan?.summary ? (
+                          <span>当前阶段：{graph.boardPlan.summary}</span>
                         ) : null}
                       </div>
+                      <div className="t3m-progress-track">
+                        <div className="t3m-progress-seg-done" style={{ width: `${donePct}%` }} />
+                        <div
+                          className="t3m-progress-seg-active"
+                          style={{ width: `${activePct}%` }}
+                        />
+                        <div className="t3m-progress-seg-wait" style={{ width: `${waitPct}%` }} />
+                      </div>
+                    </div>
 
-                      {selectedNode.threadId ? (
-                        <form
-                          className="t3m-steer-bar"
-                          onSubmit={(e) => void handleSendSteer(e)}
-                        >
-                          <div className="t3m-panel-label">
-                            <span>
-                              {selectedNode.kind === "coordinator"
-                                ? "直接向主会话下达调度补充要求"
-                                : "免跳转介入指导该子会话 (Steer / 回答提问)"}
-                            </span>
-                          </div>
-                          <div className="t3m-steer-row">
-                            <input
-                              className="t3m-input"
-                              placeholder="输入补充指令或决策答复，回车直接发送…"
-                              value={steerInput}
-                              onChange={(e) => setSteerInput(e.target.value)}
-                            />
-                            <button
-                              type="submit"
-                              className="t3m-btn t3m-btn-primary"
-                              disabled={!steerInput.trim()}
+                    <div className="t3m-body">
+                      <div className="t3m-canvas-pane">
+                        <div className="t3m-canvas-toolbar">
+                          <div
+                            style={{
+                              display: "flex",
+                              gap: "8px",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: "12px",
+                                fontWeight: 600,
+                                color: "var(--foreground)",
+                              }}
                             >
-                              发送
-                            </button>
+                              主子波次拓扑视图
+                            </span>
+                            {graph.waves.length > 1 ? (
+                              <div className="t3m-segmented">
+                                <button
+                                  type="button"
+                                  className="t3m-seg-btn"
+                                  data-active={String(waveFilter === "all")}
+                                  onClick={() => setWaveFilter("all")}
+                                >
+                                  全部波次 ({graph.waves.length})
+                                </button>
+                                {graph.waves.map((w) => (
+                                  <button
+                                    key={w.waveIndex}
+                                    type="button"
+                                    className="t3m-seg-btn"
+                                    data-active={String(waveFilter === w.waveIndex)}
+                                    onClick={() => setWaveFilter(w.waveIndex)}
+                                  >
+                                    W{w.waveIndex} ({w.nodes.length})
+                                  </button>
+                                ))}
+                              </div>
+                            ) : null}
                           </div>
-                        </form>
+                        </div>
+                        <div className="t3m-canvas-scroll">
+                          <WaveSwimlaneTopology
+                            graph={graph}
+                            waveFilter={waveFilter}
+                            selectedNodeId={selectedNode?.id}
+                            onSelectNode={setSelectedNodeId}
+                            nowTick={nowTick}
+                          />
+                        </div>
+                      </div>
+
+                      {selectedNode ? (
+                        <div className="t3m-inspector">
+                          <div className="t3m-insp-header">
+                            {selectedLineage.length > 1 ? (
+                              <div className="t3m-lineage-bar">
+                                {selectedLineage.map((crumb, idx) => (
+                                  <React.Fragment key={crumb.id}>
+                                    {idx > 0 ? <span>›</span> : null}
+                                    <button
+                                      type="button"
+                                      className="t3m-lineage-crumb"
+                                      data-current={String(crumb.id === selectedNode.id)}
+                                      onClick={() => setSelectedNodeId(crumb.id)}
+                                      title={crumb.title}
+                                    >
+                                      {crumb.kind === "coordinator"
+                                        ? `主会话: ${crumb.title}`
+                                        : `W${crumb.waveIndex}: ${crumb.title}`}
+                                    </button>
+                                  </React.Fragment>
+                                ))}
+                              </div>
+                            ) : null}
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: "8px",
+                              }}
+                            >
+                              <span className="t3m-card-role">{selectedNode.roleLabel}</span>
+                              <span className="t3m-pill" data-status={selectedNode.status}>
+                                {selectedNode.statusLabel}
+                              </span>
+                            </div>
+                            <h3
+                              style={{
+                                margin: 0,
+                                fontSize: "14.5px",
+                                fontWeight: 650,
+                                lineHeight: 1.38,
+                              }}
+                            >
+                              {selectedNode.title}
+                            </h3>
+                            <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                              {selectedNode.threadId ? (
+                                <button
+                                  type="button"
+                                  className="t3m-btn t3m-btn-primary"
+                                  onClick={() => handleJumpToThread(selectedNode)}
+                                >
+                                  进入完整对话 ↗
+                                </button>
+                              ) : null}
+                              {selectedNode.threadId ? (
+                                <button
+                                  type="button"
+                                  className="t3m-btn"
+                                  onClick={() => void handleLoadDiff()}
+                                  disabled={diffLoading}
+                                >
+                                  {diffLoading ? "读取 Diff…" : "查看改动 Diff"}
+                                </button>
+                              ) : null}
+                              {selectedNode.threadId && isNodeActive(selectedNode.status) ? (
+                                <button
+                                  type="button"
+                                  className="t3m-btn t3m-btn-danger"
+                                  onClick={() => void handleStopNode(selectedNode)}
+                                >
+                                  中止此节点
+                                </button>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          <div className="t3m-insp-scroll">
+                            {selectedDirectChildren.length > 0 ? (
+                              <div className="t3m-panel-block">
+                                <div className="t3m-panel-label">
+                                  <span>
+                                    下级拆解子会话（共 {selectedDirectChildren.length} 个）
+                                  </span>
+                                </div>
+                                <div className="t3m-children-chips">
+                                  {selectedDirectChildren.map((child) => (
+                                    <button
+                                      key={child.id}
+                                      type="button"
+                                      className="t3m-child-chip"
+                                      onClick={() => setSelectedNodeId(child.id)}
+                                    >
+                                      <span
+                                        className={`t3m-dot${isNodeActive(child.status) ? " t3m-dot-pulse" : ""}`}
+                                        data-status={child.status}
+                                      />
+                                      <span>
+                                        W{child.waveIndex} · {child.title}
+                                      </span>
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : null}
+
+                            <div className="t3m-panel-block">
+                              <div className="t3m-panel-label">
+                                <span>
+                                  {selectedNode.kind === "coordinator"
+                                    ? "主会话目标 (Mission Goal)"
+                                    : "主会话派发指令 (Dispatched Brief)"}
+                                </span>
+                                {selectedNode.branch ? <code>{selectedNode.branch}</code> : null}
+                              </div>
+                              <RichTextBlocks
+                                text={selectedNode.brief}
+                                collapseLimit={4}
+                                resetKey={`${selectedNode.id}:brief`}
+                              />
+                            </div>
+
+                            <div className="t3m-panel-block">
+                              <div className="t3m-panel-label">
+                                <span>
+                                  {selectedNode.kind === "coordinator"
+                                    ? "主会话最新调度汇总"
+                                    : "向主会话汇报结果 / 最新结论"}
+                                </span>
+                                {selectedNode.elapsedMs !== null ? (
+                                  <span>{formatDurationMs(selectedNode.elapsedMs)}</span>
+                                ) : null}
+                              </div>
+                              <RichTextBlocks
+                                text={
+                                  selectedNode.report ||
+                                  (isNodeActive(selectedNode.status)
+                                    ? `正在执行中：${selectedNode.ticker || "等待阶段结果汇报…"}`
+                                    : "暂无汇报文本。")
+                                }
+                                collapseLimit={6}
+                                resetKey={`${selectedNode.id}:report`}
+                              />
+                            </div>
+
+                            {diffText !== null ? (
+                              <div className="t3m-panel-block">
+                                <div className="t3m-panel-label">
+                                  <span>工作区 Git Diff</span>
+                                  <button
+                                    type="button"
+                                    className="t3m-btn t3m-btn-ghost"
+                                    style={{ height: "22px", padding: "0 6px" }}
+                                    onClick={() => setDiffText(null)}
+                                  >
+                                    收起
+                                  </button>
+                                </div>
+                                <pre className="t3m-pre t3m-pre-mono">{diffText}</pre>
+                              </div>
+                            ) : null}
+                          </div>
+
+                          {selectedNode.threadId ? (
+                            <form
+                              className="t3m-steer-bar"
+                              onSubmit={(e) => void handleSendSteer(e)}
+                            >
+                              <div className="t3m-panel-label">
+                                <span>
+                                  {selectedNode.kind === "coordinator"
+                                    ? "直接向主会话下达调度补充要求"
+                                    : "免跳转介入指导该子会话 (Steer / 回答提问)"}
+                                </span>
+                              </div>
+                              <div className="t3m-steer-row">
+                                <input
+                                  className="t3m-input"
+                                  placeholder="输入补充指令或决策答复，回车直接发送…"
+                                  value={steerInput}
+                                  onChange={(e) => setSteerInput(e.target.value)}
+                                />
+                                <button
+                                  type="submit"
+                                  className="t3m-btn t3m-btn-primary"
+                                  disabled={!steerInput.trim()}
+                                >
+                                  发送
+                                </button>
+                              </div>
+                            </form>
+                          ) : null}
+                        </div>
                       ) : null}
                     </div>
-                  ) : null}
-                </div>
-              </>
-            )}
+                  </>
+                )}
+              </div>
+            </div>
 
             {showNewModal ? (
               <NewMissionModal
