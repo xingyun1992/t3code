@@ -8,6 +8,7 @@ import {
   type ServerProvider,
   type ServerProviderModel,
   type ServerProviderSlashCommand,
+  type ServerProviderUsageLimits,
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
@@ -213,6 +214,9 @@ interface AntigravityProviderOptions {
   readonly rememberRuntimeModes?: (modes: ReadonlyArray<RuntimeMode>) => Effect.Effect<void>;
   /** Last saved values, because the health check does not run a PATH agy and observes neither. */
   readonly rememberedMetadata?: Pick<ServerProvider, "version" | "slashCommands">;
+  /** Optional CLI-based usage limits probe for Usage -> Limits. */
+  readonly probeUsageLimits?: Effect.Effect<ServerProviderUsageLimits>;
+  readonly clearUsageLimits?: Effect.Effect<void>;
 }
 
 const RUNTIME_MODES_WITHOUT_AUTO = [
@@ -339,6 +343,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
               : `Antigravity did not respond to its local health check within ${timeoutMs / 1_000} seconds.`;
     const supportsTextGeneration =
       initialized !== undefined ? yield* options.supportsTextGeneration : false;
+    const probedUsageLimits =
+      initialized !== undefined &&
+      options.probeUsageLimits !== undefined &&
+      before.draft.auth.status !== "unauthenticated"
+        ? yield* options.probeUsageLimits
+        : undefined;
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     const applyCheck = (state: AntigravityProviderState) => {
       if (state.authRevision !== before.authRevision) return state;
@@ -375,6 +385,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
             ? {
                 supportsTextGeneration:
                   supportsTextGeneration && draft.auth.status !== "unauthenticated",
+                ...(probedUsageLimits !== undefined && draft.auth.status !== "unauthenticated"
+                  ? { usageLimits: probedUsageLimits }
+                  : {}),
               }
             : {}),
           ...(message ? { message } : {}),
@@ -569,6 +582,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       } satisfies AntigravityProviderState,
     ]);
     yield* rememberRuntimeModes(previousModes, RUNTIME_MODES_WITHOUT_AUTO);
+    if (options.clearUsageLimits !== undefined) {
+      yield* options.clearUsageLimits;
+    }
     discoveredSkills.clear();
     workspaceCommands.clear();
     thinkingLevels.clear();

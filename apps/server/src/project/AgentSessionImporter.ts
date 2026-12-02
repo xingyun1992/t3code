@@ -1,3 +1,8 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Codex history sync checks writer-lock files and mtime stability.
+import * as NodeFSP from "node:fs/promises";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Path helpers for Codex sessions/thread-writer-locks lookup.
+import * as NodePath from "node:path";
+
 import {
   DEFAULT_MODEL,
   DEFAULT_MODEL_BY_PROVIDER,
@@ -214,7 +219,11 @@ const make = Effect.gen(function* () {
         ),
       );
     })).flat();
-    const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
+    const outcomes = scanner.recentThreads(
+      project.workspaceRoot,
+      completedSources,
+      input.codexHistorySync,
+    );
     const importedThreadIds = new Set<ThreadId>();
     let importedCount = 0;
     let skippedCount = 0;
@@ -226,6 +235,7 @@ const make = Effect.gen(function* () {
           return;
         }
         const source = outcome.source;
+        if (input.codexHistorySync && source.provider !== "codex") return;
         const threadId = ThreadId.make(
           `import:${source.providerInstanceId}:${source.providerSessionId}`,
         );
@@ -234,6 +244,7 @@ const make = Effect.gen(function* () {
           return;
         }
         if (outcome._tag === "Duplicate") {
+          if (input.codexHistorySync) return;
           if (importedThreadIds.has(threadId)) {
             yield* runtimes.recordImportedTranscript({ threadId, source }).pipe(Effect.ignore);
           }
@@ -273,6 +284,124 @@ const make = Effect.gen(function* () {
             { onConflict: "ignore" },
           );
           const existing = yield* Effect.option(orchestrator.getThreadRecords(threadId, []));
+          if (input.codexHistorySync) {
+            const incoming = thread.messages;
+            if (incoming[0]?.role !== "user" || incoming.at(-1)?.role !== "assistant") {
+              return false;
+            }
+            const transcriptReady = () =>
+              Effect.promise(async () => {
+                try {
+                  let sessions = NodePath.dirname(source.filePath);
+                  while (
+                    NodePath.basename(sessions) !== "sessions" &&
+                    NodePath.dirname(sessions) !== sessions
+                  ) {
+                    sessions = NodePath.dirname(sessions);
+                  }
+                  if (
+                    NodePath.basename(sessions) !== "sessions" ||
+                    !/^[0-9a-f-]{36}$/i.test(nativeThreadId)
+                  ) {
+                    return false;
+                  }
+                  const lock = NodePath.join(
+                    NodePath.dirname(sessions),
+                    "thread-writer-locks",
+                    `${nativeThreadId}.lock`,
+                  );
+                  if (!outcome.codexHasCompletedSnapshot) {
+                    try {
+                      await NodeFSP.stat(lock);
+                      return false;
+                    } catch (error) {
+                      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+                    }
+                  }
+                  const stats = await NodeFSP.stat(source.filePath);
+                  return (
+                    stats.isFile() &&
+                    stats.size === source.size &&
+                    source.mtimeMs !== null &&
+                    Math.abs(stats.mtimeMs - source.mtimeMs) < 1
+                  );
+                } catch {
+                  return false;
+                }
+              });
+
+            if (Option.isNone(existing)) {
+              if (!(yield* transcriptReady())) return false;
+            } else {
+              return yield* threadCommands.withLock(
+                threadId,
+                Effect.gen(function* () {
+                  const current = yield* orchestrator.getThreadRecords(threadId, [
+                    "messages",
+                    "providerThreads",
+                    "runs",
+                  ]);
+                  const runtime = yield* runtimes.getByThreadId({ threadId });
+                  if (
+                    current.thread.projectId !== input.projectId ||
+                    current.thread.historyOrigin !== "v1_import" ||
+                    current.thread.deletedAt !== null ||
+                    current.thread.archivedAt !== null ||
+                    Option.isNone(runtime) ||
+                    runtime.value.status !== "stopped" ||
+                    current.runs.some((run) => run.completedAt === null)
+                  ) {
+                    return false;
+                  }
+
+                  const native = current.providerThreads.find(
+                    (candidate) =>
+                      candidate.id === current.thread.activeProviderThreadId &&
+                      candidate.driver === "codex" &&
+                      candidate.providerInstanceId === source.providerInstanceId &&
+                      candidate.nativeThreadRef?.nativeId === nativeThreadId,
+                  );
+                  if (!native) return false;
+
+                  const stored = current.messages;
+                  if (
+                    thread.omittedMessageCount !== 0 ||
+                    stored.length === 0 ||
+                    stored.length > incoming.length ||
+                    stored.some((message, index) => {
+                      const next = incoming[index];
+                      return (
+                        message.streaming ||
+                        next === undefined ||
+                        message.role !== next.role ||
+                        message.text !== next.text
+                      );
+                    })
+                  ) {
+                    return false;
+                  }
+
+                  const additions = incoming.slice(stored.length);
+                  if (additions.length > 0 && additions[0]?.role !== "user") return false;
+                  if (!(yield* transcriptReady())) return false;
+                  if (additions.length > 0) {
+                    yield* eventSink.write({
+                      events: additions.flatMap((message, index) =>
+                        messageEvents({
+                          threadId,
+                          index: stored.length + index,
+                          message,
+                        }),
+                      ),
+                    });
+                  }
+                  yield* runtimes.recordImportedTranscript({ threadId, source });
+                  importedThreadIds.add(threadId);
+                  return additions.length > 0 ? true : null;
+                }),
+              );
+            }
+          }
           if (Option.isSome(existing)) {
             if (existing.value.thread.projectId !== input.projectId) {
               return yield* new AgentSessionThreadProjectConflictError({
@@ -367,9 +496,9 @@ const make = Effect.gen(function* () {
             createdAt,
             updatedAt,
             archivedAt: null,
-            settledOverride: "settled",
-            settledAt: updatedAt,
-            unsettledAt: null,
+            settledOverride: input.codexHistorySync ? "active" : "settled",
+            settledAt: input.codexHistorySync ? null : updatedAt,
+            unsettledAt: input.codexHistorySync ? updatedAt : null,
             snoozedUntil: null,
             snoozedAt: null,
             pinnedAt: null,

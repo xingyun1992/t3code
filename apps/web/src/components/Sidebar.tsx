@@ -350,7 +350,7 @@ const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Ma
 const EMPTY_THREADS: readonly EnvironmentThreadShell[] = [];
 const EMPTY_DRAFT_IDS: readonly DraftId[] = [];
 
-const FOLDER_PREVIEW_COUNT = 6;
+const FOLDER_PREVIEW_COUNT = 5;
 const SETTLED_TAIL_INITIAL_COUNT = 10;
 const SETTLED_TAIL_PAGE_COUNT = 25;
 const REVEAL_ROW_CLASS_NAME =
@@ -358,6 +358,7 @@ const REVEAL_ROW_CLASS_NAME =
 const SETTLED_SHELF_EXPANDED_KEY = "t3code:sidebar:settled-expanded";
 const SNOOZED_SHELF_EXPANDED_KEY = "t3code:sidebar:snoozed-expanded";
 const WORKING_SHELF_EXPANDED_KEY = "t3code:sidebar:working-expanded";
+const PROJECT_FOLDER_SHOW_ALL_KEY = "t3code:sidebar:project-folder-show-all";
 
 const inboxReturns = createInboxReturnTracker();
 
@@ -496,7 +497,12 @@ function useSidebarThreads(input: {
   // Shared with the old per-project sidebar, so folders keep their open state.
   const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
   const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
-  const [showAllFolderKeys, setShowAllFolderKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [showAllFolderList, setShowAllFolderList] = useLocalStorage(
+    PROJECT_FOLDER_SHOW_ALL_KEY,
+    [],
+    Schema.Array(Schema.String),
+  );
+  const showAllFolderKeys: ReadonlySet<string> = new Set(showAllFolderList);
   const [settledTail, setSettledTail] = useState({
     scopeKey: projectScopeKey,
     count: SETTLED_TAIL_INITIAL_COUNT,
@@ -631,10 +637,10 @@ function useSidebarThreads(input: {
       setProjectExpanded(keys, !resolveProjectExpanded(projectExpandedById, keys));
     },
     toggleProjectFolderShowAll: (projectKey: string) =>
-      setShowAllFolderKeys((current) => {
+      setShowAllFolderList((current) => {
         const next = new Set(current);
         if (!next.delete(projectKey)) next.add(projectKey);
-        return next;
+        return [...next];
       }),
     renderedSettledThreads,
     visibleSnoozedThreads,

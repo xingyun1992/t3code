@@ -238,6 +238,7 @@ export type AgentSessionRecentThread =
       readonly source: AgentSessionImportSource;
       /** The root's linked worktree the session ran in, or null when it ran in the root. */
       readonly worktree: { readonly path: string; readonly branch: string | null } | null;
+      readonly codexHasCompletedSnapshot?: boolean;
     }
   | { readonly _tag: "AlreadyImported"; readonly source: AgentSessionImportSource }
   | { readonly _tag: "Duplicate"; readonly source: AgentSessionImportSource }
@@ -250,6 +251,7 @@ export class AgentSessionScanner extends Context.Service<
     readonly recentThreads: (
       workspaceRoot: string,
       completedSources?: ReadonlyArray<AgentSessionImportSource>,
+      codexHistorySync?: boolean,
     ) => Stream.Stream<AgentSessionRecentThread, AgentSessionScanError>;
   }
 >()("t3/project/AgentSessionScanner") {}
@@ -1407,6 +1409,7 @@ export const make = Effect.gen(function* () {
     source: AgentSessionSource,
     decompressionBudget: { bytesRemaining: number },
     prefix?: { readonly endByteOffset: number; readonly historyBytes: number },
+    completedCodexOnly = false,
   ) {
     const compressed = isCompressedTranscript(filePath);
     const readToEnd = compressed && prefix === undefined;
@@ -1445,6 +1448,8 @@ export const make = Effect.gen(function* () {
             let reader = createTranscriptJsonReader(reserve, selectTranscriptPath);
             let decoder = new TextDecoder();
             let recordStarted = false;
+            let sawCodexTurn = false;
+            let completedRecordCount = 0;
 
             const finishRecord = () => {
               reader.write(decoder.decode());
@@ -1462,6 +1467,20 @@ export const make = Effect.gen(function* () {
                 }
                 if (source === "claudeAgent") {
                   claudeFields = foldClaudeFields(claudeFields, decoded.value);
+                }
+                if (
+                  completedCodexOnly &&
+                  source === "codex" &&
+                  decoded.value.type === "event_msg"
+                ) {
+                  const eventType = decoded.value.payload?.type;
+                  if (eventType === "task_started" || eventType === "turn_aborted") {
+                    sawCodexTurn = true;
+                  }
+                  if (eventType === "task_complete") {
+                    sawCodexTurn = true;
+                    completedRecordCount = records.length;
+                  }
                 }
                 if (shouldRetainDecodedRecord(source, decoded.value)) {
                   if (source === "claudeAgent") {
@@ -1533,7 +1552,13 @@ export const make = Effect.gen(function* () {
               return null;
             return sameTranscriptIdentity(expected, transcriptIdentity(filePath, yield* file.stat))
               ? {
-                  records: source === "claudeAgent" ? claudeHistory.records() : records,
+                  records:
+                    source === "claudeAgent"
+                      ? claudeHistory.records()
+                      : sawCodexTurn
+                        ? records.slice(0, completedRecordCount)
+                        : records,
+                  codexHasCompletedSnapshot: completedRecordCount > 0,
                   droppedMessageCount: claudeHistory.droppedMessageCount(),
                   cwd,
                   claudeFields,
@@ -2180,6 +2205,7 @@ export const make = Effect.gen(function* () {
     return {
       candidates,
       scannedAt: DateTime.formatIso(yield* DateTime.now),
+      codexHistorySyncSupported: true,
       ...(truncated ? { truncated: true } : {}),
     };
   });
@@ -2187,6 +2213,7 @@ export const make = Effect.gen(function* () {
   const prepareRecentThreads = Effect.fn("AgentSessionScanner.prepareRecentThreads")(function* (
     workspaceRoot: string,
     completedSources: ReadonlyArray<AgentSessionImportSource>,
+    codexHistorySync = false,
   ) {
     const root = path.resolve(expandHomePath(workspaceRoot, homeDir));
     const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
@@ -2398,6 +2425,8 @@ export const make = Effect.gen(function* () {
             identity,
             candidate.source,
             decompressionBudget,
+            undefined,
+            codexHistorySync,
           );
           if (snapshot === null) {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
@@ -2476,6 +2505,7 @@ export const make = Effect.gen(function* () {
           importedSessions.add(sessionKey);
           return Option.some<AgentSessionRecentThread>({
             _tag: "Importable",
+            codexHasCompletedSnapshot: snapshot.codexHasCompletedSnapshot,
             thread:
               savedTitle === undefined ? parsedThread : { ...parsedThread, title: savedTitle },
             source,
@@ -2491,7 +2521,8 @@ export const make = Effect.gen(function* () {
   const recentThreads: AgentSessionScanner["Service"]["recentThreads"] = (
     workspaceRoot,
     completedSources = [],
-  ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources));
+    codexHistorySync = false,
+  ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources, codexHistorySync));
 
   return AgentSessionScanner.of({ scan, recentThreads });
 });
