@@ -205,6 +205,75 @@ describe("missionLogic", () => {
       "从当前父会话提交 b9c9695 的独立工作树继续采购全模块审计已列明的需求中心缺项。第一业务切片是独立物料计划采购建议的自定义付款方式与定金编辑，同会话后续按条件实现按份额采购。先用 Chrome 隔离回放实际旧入口并核对 DTO、权限、精度、份额为 0 等边界场景。每个可验切片用 Yarn 与本地单测验证，完成后逐文件提交并汇报验收结果。";
     const blocks = splitReadableBlocks(dense);
     expect(blocks.length).toBeGreaterThanOrEqual(2);
+
+    const psScript = '\'$p=""D:/workspace/vue/userLogin/foo.vue"; Get-Content $p';
+    const cleanedPs = cleanCommandPreview(psScript);
+    expect(cleanedPs).not.toMatch(/\$p=/);
+    expect(cleanedPs).toMatch(/检索|脚本/);
+  });
+
+  it("strictly isolates family and never leaks subagents from other missions", () => {
+    const graph = buildMissionGraph({
+      rootThreadId: "mission-A",
+      environmentId: "env-1",
+      familyThreads: [
+        {
+          id: "mission-A",
+          environmentId: "env-1",
+          title: "采购主会话",
+          status: "idle",
+          lineage: { rootThreadId: "mission-A", parentThreadId: null, relationshipToParent: null },
+        },
+        {
+          id: "child-A1",
+          environmentId: "env-1",
+          title: "采购子任务 1",
+          status: "completed",
+          lineage: { rootThreadId: "mission-A", parentThreadId: "mission-A", relationshipToParent: "subagent" },
+        },
+        {
+          id: "mission-B",
+          environmentId: "env-1",
+          title: "运维排查主会话",
+          status: "idle",
+          lineage: { rootThreadId: "mission-B", parentThreadId: null, relationshipToParent: null },
+        },
+        {
+          id: "child-B1",
+          environmentId: "env-1",
+          title: "核实Nacos日志数据源",
+          status: "completed",
+          lineage: { rootThreadId: "mission-B", parentThreadId: "mission-B", relationshipToParent: "subagent" },
+        },
+      ],
+      projectionsById: new Map([
+        [
+          "mission-A",
+          {
+            runs: [{ id: "run-A1", ordinal: 1, status: "completed" }],
+            subagents: [
+              { id: "sa-A1", runId: "run-A1", childThreadId: "child-A1", status: "completed", title: "采购子任务 1" },
+            ],
+          },
+        ],
+        [
+          "mission-B",
+          {
+            runs: [{ id: "run-B1", ordinal: 1, status: "completed" }],
+            subagents: [
+              { id: "sa-B1", runId: "run-B1", childThreadId: "child-B1", status: "completed", title: "核实Nacos日志数据源" },
+              { id: "sa-B2", runId: "run-B1", childThreadId: "child-B2", status: "completed", title: "线上排查租户活跃度" },
+            ],
+          },
+        ],
+      ]),
+    });
+
+    expect(graph.allChildren).toHaveLength(1);
+    expect(graph.allChildren[0]?.id).toBe("child-A1");
+    expect(graph.nodesById.has("mission-B")).toBe(false);
+    expect(graph.nodesById.has("child-B1")).toBe(false);
+    expect(graph.nodesById.has("child-B2")).toBe(false);
   });
 
   it("generates coordinator prompt and extracts checkpoint/review diffs", () => {

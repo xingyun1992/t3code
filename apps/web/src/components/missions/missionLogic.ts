@@ -34,6 +34,8 @@ export interface MissionShellLike {
   readonly status?: string | null;
   readonly activityRunStatus?: string | null;
   readonly latestRunId?: string | null;
+  readonly latestRunCompletedAt?: unknown;
+  readonly settledAt?: unknown;
   readonly latestRun?: { readonly status?: string | null; readonly completedAt?: unknown } | null;
   readonly pendingRuntimeRequest?: { readonly kind?: string | null } | null;
   readonly modelSelection?: string | { readonly model?: string | null; readonly modelId?: string | null } | null;
@@ -397,23 +399,20 @@ export function cleanCommandPreview(rawCmd: string): string {
   const wrapped = shellWrap.exec(s);
   if (wrapped?.[1]) {
     s = wrapped[1].trim();
-    if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
-      s = s.slice(1, -1).trim();
-    }
   }
+  s = s.replace(/^['"`]+/, "").replace(/['"`]+$/, "").trim();
 
-  const segments = s
+  const rawSegments = s
     .split(/\s*;\s*|\s*&&\s*/)
-    .map((part) => part.trim())
-    .filter(
-      (part) =>
-        part &&
-        !/^\$[A-Za-z0-9_:]+=/.test(part) &&
-        !/^if\s*\(\s*\$/.test(part) &&
-        !/^Get-Content\b/i.test(part) &&
-        !/^Set-Location\b|^cd\s+/i.test(part),
-    );
-  const core = segments[0] || s;
+    .map((part) => part.replace(/^['"`]+/, "").trim())
+    .filter(Boolean);
+  const segments = rawSegments.filter(
+    (part) =>
+      !/^\$[A-Za-z0-9_:]+\s*=/.test(part) &&
+      !/^if\s*\(\s*\$/.test(part) &&
+      !/^Set-Location\b|^cd\s+/i.test(part),
+  );
+  const core = segments[0] || rawSegments[0] || s;
   const lower = core.toLowerCase();
 
   if (
@@ -430,6 +429,15 @@ export function cleanCommandPreview(rawCmd: string): string {
   }
   if (/^git\s+(status|diff|commit|log|branch|checkout|merge|add)\b/.test(lower)) {
     return `Git · ${core.slice(0, 48)}`;
+  }
+  if (
+    /^(?:get-content|select-string|get-childitem|rg|grep|findstr|cat|head|tail)\b/i.test(core) ||
+    /\[system\.io\.file\]/i.test(core)
+  ) {
+    return "检索 / 读取项目文件";
+  }
+  if (/^\$[A-Za-z0-9_:]+\s*=/.test(core) || /^(?:foreach|for|while|if)\s*\(/i.test(core)) {
+    return "执行脚本检查 / 文件分析";
   }
   return `> ${core.slice(0, 64)}`;
 }
@@ -844,10 +852,18 @@ export function discoverMissionSummaries(
 
     for (const child of sortedChildren) {
       const pendingKind = child.pendingRuntimeRequest?.kind ?? null;
-      const st = normalizeNodeStatus(
-        child.activityRunStatus ?? child.status,
+      let st = normalizeNodeStatus(
+        child.activityRunStatus ?? child.status ?? child.latestRun?.status,
         pendingKind && pendingKind !== "auth_refresh" ? pendingKind : null,
       );
+      if (
+        st === "idle" &&
+        (child.latestRunCompletedAt != null ||
+          child.settledAt != null ||
+          child.latestRun?.completedAt != null)
+      ) {
+        st = "completed";
+      }
       if (st === "running" || st === "queued") runningChildren += 1;
       else if (st === "waiting_approval" || st === "waiting_input") waitingChildren += 1;
       else if (st === "completed") completedChildren += 1;
@@ -925,9 +941,24 @@ export function buildMissionGraph({
   readonly titlesById?: Readonly<Record<string, string>>;
   readonly nowMs?: number;
 }): MissionGraph {
-  const shellsById = new Map<string, MissionShellLike>();
+  const rawShellsById = new Map<string, MissionShellLike>();
   for (const s of familyThreads) {
-    if (s?.id) shellsById.set(s.id, s);
+    if (s?.id) rawShellsById.set(s.id, s);
+  }
+
+  // Strictly scope shells to this rootThreadId's family so unrelated missions can never leak in.
+  const shellsById = new Map<string, MissionShellLike>();
+  for (const s of rawShellsById.values()) {
+    const resolvedRoot = resolveRootIdForShell(s, rawShellsById);
+    const matchesRoot =
+      s.id === rootThreadId ||
+      resolvedRoot === rootThreadId ||
+      s.lineage?.rootThreadId === rootThreadId ||
+      s.lineage?.parentThreadId === rootThreadId ||
+      s.delegatedFrom?.threadId === rootThreadId;
+    if (matchesRoot) {
+      shellsById.set(s.id, s);
+    }
   }
 
   const rootProj = projectionsById.get(rootThreadId) ?? null;
@@ -951,18 +982,38 @@ export function buildMissionGraph({
   const subagentByChildThreadId = new Map<string, MissionSubagentLike>();
   const inlineSubagents: MissionSubagentLike[] = [];
 
-  const allProjs = new Map(projectionsById);
-  if (rootProj && !allProjs.has(rootThreadId)) allProjs.set(rootThreadId, rootProj);
+  // Only inspect projections belonging to rootThreadId and its own reachable descendants.
+  const allowedOwnerIds = new Set<string>([rootThreadId, ...shellsById.keys()]);
+  const inspectedOwners = new Set<string>();
+  const ownerQueue: string[] = [...allowedOwnerIds];
 
-  for (const [ownerThreadId, proj] of allProjs.entries()) {
+  while (ownerQueue.length > 0) {
+    const ownerThreadId = ownerQueue.shift();
+    if (!ownerThreadId || inspectedOwners.has(ownerThreadId)) continue;
+    inspectedOwners.add(ownerThreadId);
+
+    const proj = projectionsById.get(ownerThreadId);
     if (!Array.isArray(proj?.subagents)) continue;
+
     for (const sub of proj.subagents) {
       if (!sub) continue;
       if (sub.childThreadId) {
+        if (sub.childThreadId === rootThreadId) continue;
+        const rawChildShell = rawShellsById.get(sub.childThreadId);
+        if (
+          rawChildShell?.lineage?.rootThreadId &&
+          rawChildShell.lineage.rootThreadId !== rootThreadId
+        ) {
+          continue;
+        }
         subagentByChildThreadId.set(sub.childThreadId, {
           ...sub,
           parentThreadId: ownerThreadId,
         });
+        if (!allowedOwnerIds.has(sub.childThreadId)) {
+          allowedOwnerIds.add(sub.childThreadId);
+          ownerQueue.push(sub.childThreadId);
+        }
       } else {
         inlineSubagents.push({
           ...sub,
@@ -971,6 +1022,13 @@ export function buildMissionGraph({
       }
     }
   }
+
+  const allProjs = new Map<string, MissionProjectionLike>();
+  for (const id of allowedOwnerIds) {
+    const p = projectionsById.get(id);
+    if (p) allProjs.set(id, p);
+  }
+  if (rootProj && !allProjs.has(rootThreadId)) allProjs.set(rootThreadId, rootProj);
 
   const nodesById = new Map<string, MissionNode>();
 
@@ -1026,7 +1084,7 @@ export function buildMissionGraph({
   nodesById.set(rootThreadId, rootNode);
 
   const candidateThreadIds = new Set<string>();
-  for (const s of familyThreads) {
+  for (const s of shellsById.values()) {
     if (s?.id && s.id !== rootThreadId) candidateThreadIds.add(s.id);
   }
   for (const childId of subagentByChildThreadId.keys()) {

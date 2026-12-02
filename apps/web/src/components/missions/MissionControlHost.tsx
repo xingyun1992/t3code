@@ -683,7 +683,10 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
   const [selectedMissionKey, setSelectedMissionKey] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [waveFilter, setWaveFilter] = useState<"all" | number>("all");
-  const [familyThreads, setFamilyThreads] = useState<MissionShellLike[]>([]);
+  const [familyState, setFamilyState] = useState<{
+    rootKey: string | null;
+    threads: MissionShellLike[];
+  }>({ rootKey: null, threads: [] });
   const [discoveredFamilyThreads, setDiscoveredFamilyThreads] = useState<MissionShellLike[]>([]);
   const [titlesById, setTitlesById] = useState<Record<string, string>>({});
   const [streamedChildProjs, setStreamedChildProjs] = useState<Map<string, MissionProjectionLike>>(
@@ -696,6 +699,8 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [routeParams, setRouteParams] = useState(() => readRouteThreadParams(router));
   const scannedRootKeysRef = useRef<Set<string>>(new Set());
+  const runnersRef = useRef({ runThreadFamily, runDiscoveryFamily, runThreadTitles });
+  runnersRef.current = { runThreadFamily, runDiscoveryFamily, runThreadTitles };
 
   const projectsById = useMemo(() => {
     const map = new Map<string, ProjectOption>();
@@ -776,7 +781,7 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
           if (!item) break;
           scannedRootKeysRef.current.add(item.key);
           try {
-            const res = await runDiscoveryFamily({
+            const res = await runnersRef.current.runDiscoveryFamily({
               environmentId: EnvironmentId.make(item.environmentId),
               input: { threadId: ThreadId.make(item.threadId) },
             });
@@ -813,11 +818,11 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
     return () => {
       cancelled = true;
     };
-  }, [isOpen, allShells, runDiscoveryFamily]);
+  }, [isOpen, allShells]);
 
   const combinedExtraFamily = useMemo(
-    () => [...discoveredFamilyThreads, ...familyThreads],
-    [discoveredFamilyThreads, familyThreads],
+    () => [...discoveredFamilyThreads, ...familyState.threads],
+    [discoveredFamilyThreads, familyState.threads],
   );
 
   const missions = useMemo(
@@ -914,29 +919,46 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
   useEffect(() => {
     if (!isOpen || !activeMission?.environmentId || !activeMission.rootThreadId) return undefined;
     let cancelled = false;
-    const envId = EnvironmentId.make(activeMission.environmentId);
-    const rootId = ThreadId.make(activeMission.rootThreadId);
+    const expectedKey = activeMission.key;
+    const targetEnvStr = activeMission.environmentId;
+    const targetRootStr = activeMission.rootThreadId;
+    const envId = EnvironmentId.make(targetEnvStr);
+    const rootId = ThreadId.make(targetRootStr);
+
+    // Immediately drop previous mission's familyThreads so stale roots can never leak.
+    setFamilyState((prev) =>
+      prev.rootKey === expectedKey ? prev : { rootKey: expectedKey, threads: [] },
+    );
 
     const loadFamily = async () => {
       try {
-        const res = await runThreadFamily({
+        const res = await runnersRef.current.runThreadFamily({
           environmentId: envId,
           input: { threadId: rootId },
         });
         if (!cancelled && res?._tag === "Success" && Array.isArray(res.value?.threads)) {
           const loaded: MissionShellLike[] = (
             res.value.threads as unknown as MissionShellLike[]
-          ).map((t) => ({
-            ...t,
-            environmentId: t.environmentId ?? activeMission.environmentId ?? null,
-          }));
-          setFamilyThreads(loaded);
+          )
+            .map((t) => ({
+              ...t,
+              environmentId: t.environmentId ?? targetEnvStr,
+            }))
+            .filter(
+              (t) =>
+                Boolean(t?.id) &&
+                (t.id === targetRootStr ||
+                  t.lineage?.rootThreadId === targetRootStr ||
+                  t.lineage?.parentThreadId === targetRootStr ||
+                  t.delegatedFrom?.threadId === targetRootStr),
+            );
+          setFamilyState({ rootKey: expectedKey, threads: loaded });
           const ids = loaded
             .map((t) => t.id)
             .filter(Boolean)
             .map((id) => ThreadId.make(id));
           if (ids.length > 0) {
-            const titleRes = await runThreadTitles({
+            const titleRes = await runnersRef.current.runThreadTitles({
               environmentId: envId,
               input: { threadIds: ids },
             });
@@ -956,13 +978,7 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [
-    isOpen,
-    activeMission?.environmentId,
-    activeMission?.rootThreadId,
-    runThreadFamily,
-    runThreadTitles,
-  ]);
+  }, [isOpen, activeMission?.key, activeMission?.environmentId, activeMission?.rootThreadId]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -981,43 +997,64 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
 
   const missionFamilyShells = useMemo(() => {
     if (!activeMission) return [];
+    const targetRoot = activeMission.rootThreadId;
+    const targetEnv = activeMission.environmentId;
+    const matchesFamily = (s: MissionShellLike) =>
+      Boolean(s?.id) &&
+      (s.environmentId ?? targetEnv) === targetEnv &&
+      (s.id === targetRoot ||
+        s.lineage?.rootThreadId === targetRoot ||
+        s.lineage?.parentThreadId === targetRoot ||
+        s.delegatedFrom?.threadId === targetRoot);
+
     const byId = new Map<string, MissionShellLike>();
     for (const s of [...allShells, ...discoveredFamilyThreads]) {
-      if (
-        s.environmentId === activeMission.environmentId &&
-        (s.id === activeMission.rootThreadId ||
-          s.lineage?.rootThreadId === activeMission.rootThreadId ||
-          s.lineage?.parentThreadId === activeMission.rootThreadId)
-      ) {
+      if (matchesFamily(s)) {
         byId.set(s.id, s);
       }
     }
-    for (const f of familyThreads) {
-      if (f?.id) byId.set(f.id, { ...byId.get(f.id), ...f });
+    if (familyState.rootKey === activeMission.key) {
+      for (const f of familyState.threads) {
+        if (matchesFamily(f)) {
+          byId.set(f.id, { ...byId.get(f.id), ...f });
+        }
+      }
     }
     return [...byId.values()];
-  }, [activeMission, allShells, discoveredFamilyThreads, familyThreads]);
+  }, [activeMission, allShells, discoveredFamilyThreads, familyState]);
 
   const projectionsMap = useMemo(() => {
-    const map = new Map<string, MissionProjectionLike>(streamedChildProjs);
-    if (activeMission && rootProjection) {
+    const map = new Map<string, MissionProjectionLike>();
+    if (!activeMission) return map;
+    if (rootProjection) {
       map.set(activeMission.rootThreadId, rootProjection);
     }
-    if (activeMission?.environmentId) {
+    // Strictly scope projections to THIS mission's family threads (never leak other missions' roots).
+    const allowedIds = new Set<string>(missionFamilyShells.map((s) => s.id));
+    if (Array.isArray(rootProjection?.subagents)) {
+      for (const sub of rootProjection.subagents) {
+        if (sub?.childThreadId) allowedIds.add(sub.childThreadId);
+      }
+    }
+    if (activeMission.environmentId) {
       const envId = EnvironmentId.make(activeMission.environmentId);
-      for (const s of missionFamilyShells) {
-        if (!map.has(s.id)) {
-          try {
-            const cached = appAtomRegistry.get(
-              environmentThreadDetails.quietThreadAtom({
-                environmentId: envId,
-                threadId: ThreadId.make(s.id),
-              }),
-            )?.projection as unknown as MissionProjectionLike | undefined;
-            if (cached) map.set(s.id, cached);
-          } catch {
-            // Ignore unmounted atom reads.
-          }
+      for (const id of allowedIds) {
+        if (id === activeMission.rootThreadId) continue;
+        const streamed = streamedChildProjs.get(id);
+        if (streamed) {
+          map.set(id, streamed);
+          continue;
+        }
+        try {
+          const cached = appAtomRegistry.get(
+            environmentThreadDetails.quietThreadAtom({
+              environmentId: envId,
+              threadId: ThreadId.make(id),
+            }),
+          )?.projection as unknown as MissionProjectionLike | undefined;
+          if (cached) map.set(id, cached);
+        } catch {
+          // Ignore unmounted atom reads.
         }
       }
     }
@@ -1354,7 +1391,7 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
 
     if (res?._tag !== "Failure") {
       const newKey = `${project.environmentId ?? "local"}:${newTid}`;
-      setFamilyThreads([]);
+      setFamilyState({ rootKey: newKey, threads: [] });
       setSelectedMissionKey(newKey);
       setSelectedNodeId(newTid);
       setIsOpen(true);
@@ -1558,6 +1595,12 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
                       filteredNavMissions.map((m) => {
                         const isSelected = activeMission?.key === m.key;
                         const timeLabel = formatShortTime(m.updatedAtMs, nowTick);
+                        const liveTotal =
+                          isSelected && graph ? graph.allChildren.length : m.childCount;
+                        const liveRunning =
+                          isSelected && graph ? graph.stats.runningCount : m.runningChildren;
+                        const liveCompleted =
+                          isSelected && graph ? graph.stats.completedCount : m.completedChildren;
                         return (
                           <div
                             key={m.key}
@@ -1579,46 +1622,51 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
                               </div>
                               <div className="t3m-nav-item-title">{m.title}</div>
                               <div className="t3m-nav-item-meta">
-                                {m.childCount > 0 ? (
+                                {liveTotal > 0 ? (
                                   <span className="t3m-nav-split-badge">
-                                    拆出 {m.childCount} 个子会话
+                                    拆出 {liveTotal} 个子会话
                                   </span>
                                 ) : (
                                   <span>单会话（未拆子任务）</span>
                                 )}
-                                {m.runningChildren > 0 ? (
+                                {liveRunning > 0 ? (
                                   <span
                                     style={{ color: "var(--info, #3b82f6)", fontWeight: 600 }}
                                   >
-                                    {m.runningChildren} 执行中
+                                    {liveRunning} 执行中 · {liveCompleted}/{liveTotal} 完成
                                   </span>
-                                ) : m.childCount > 0 ? (
+                                ) : liveTotal > 0 ? (
                                   <span>
-                                    {m.completedChildren}/{m.childCount} 完成
+                                    {liveCompleted}/{liveTotal} 完成
                                   </span>
                                 ) : null}
                               </div>
                             </button>
                             {isSelected && m.childPreviews.length > 0 ? (
                               <div className="t3m-nav-children">
-                                {m.childPreviews.map((child) => (
-                                  <button
-                                    key={child.id}
-                                    type="button"
-                                    className="t3m-nav-child-btn"
-                                    data-selected={String(selectedNode?.id === child.id)}
-                                    style={child.isNested ? { paddingLeft: "18px" } : undefined}
-                                    onClick={() => handleSelectMissionFromNav(m, child.id)}
-                                    title={child.title}
-                                  >
-                                    <span style={{ opacity: 0.55 }}>└</span>
-                                    <span
-                                      className={`t3m-dot${isNodeActive(child.status) ? " t3m-dot-pulse" : ""}`}
-                                      data-status={child.status}
-                                    />
-                                    <span className="t3m-nav-child-label">{child.title}</span>
-                                  </button>
-                                ))}
+                                {m.childPreviews.map((child) => {
+                                  const liveStatus =
+                                    (graph && graph.nodesById.get(child.id)?.status) ||
+                                    child.status;
+                                  return (
+                                    <button
+                                      key={child.id}
+                                      type="button"
+                                      className="t3m-nav-child-btn"
+                                      data-selected={String(selectedNode?.id === child.id)}
+                                      style={child.isNested ? { paddingLeft: "18px" } : undefined}
+                                      onClick={() => handleSelectMissionFromNav(m, child.id)}
+                                      title={child.title}
+                                    >
+                                      <span style={{ opacity: 0.55 }}>└</span>
+                                      <span
+                                        className={`t3m-dot${isNodeActive(liveStatus) ? " t3m-dot-pulse" : ""}`}
+                                        data-status={liveStatus}
+                                      />
+                                      <span className="t3m-nav-child-label">{child.title}</span>
+                                    </button>
+                                  );
+                                })}
                               </div>
                             ) : null}
                           </div>
