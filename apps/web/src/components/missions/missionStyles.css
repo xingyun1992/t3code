@@ -330,13 +330,19 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
+.t3m-nav-list > * {
+  flex-shrink: 0;
+}
+
 .t3m-nav-item {
+  flex-shrink: 0;
   border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
   border-radius: calc(var(--radius, 8px) - 1px);
   background: var(--card, var(--background));
@@ -423,10 +429,14 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
+  max-height: 280px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: color-mix(in srgb, var(--background) 55%, transparent);
 }
 
 .t3m-nav-child-btn {
+  flex-shrink: 0;
   appearance: none;
   border: none;
   background: transparent;
@@ -994,6 +1004,7 @@
 }
 
 .t3m-panel-block {
+  flex-shrink: 0;
   border: 1px solid var(--border);
   border-radius: calc(var(--radius, 8px) + 1px);
   background: color-mix(in srgb, var(--background) 70%, var(--card, var(--muted)));
@@ -1333,6 +1344,7 @@
 }
 
 .t3m-policy-section {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
