@@ -2078,6 +2078,78 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
     return picked;
   }, [isOpen, graph, selectedNode?.threadId, selectedNode?.id]);
 
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const navChildrenRef = useRef<HTMLDivElement | null>(null);
+  const autoScrolledMissionRef = useRef<string | null>(null);
+  const pendingScrollNodeRef = useRef<string | null>(null);
+
+  const scrollCanvasToLatest = useCallback((behavior: ScrollBehavior = "auto") => {
+    const canvasEl = canvasScrollRef.current;
+    if (canvasEl) {
+      const lanes = canvasEl.querySelectorAll(".t3m-wave-lane");
+      const lastLane = lanes[lanes.length - 1];
+      if (lastLane && typeof lastLane.scrollIntoView === "function") {
+        lastLane.scrollIntoView({ behavior, block: "end" });
+      } else {
+        canvasEl.scrollTo({ top: canvasEl.scrollHeight, behavior });
+      }
+    }
+    const navEl = navChildrenRef.current;
+    if (navEl) {
+      navEl.scrollTo({ top: navEl.scrollHeight, behavior });
+    }
+  }, []);
+
+  const scrollCanvasToNode = useCallback(
+    (nodeId: string, behavior: ScrollBehavior = "smooth") => {
+      const canvasEl = canvasScrollRef.current;
+      if (!canvasEl || !nodeId) return false;
+      const cards = canvasEl.querySelectorAll("[data-t3m-node-id]");
+      for (const card of cards) {
+        if (card.getAttribute("data-t3m-node-id") === nodeId) {
+          card.scrollIntoView({ behavior, block: "center" });
+          return true;
+        }
+      }
+      return false;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!isOpen) {
+      autoScrolledMissionRef.current = null;
+      return undefined;
+    }
+    if (!activeMission?.key || !graph || graph.waves.length === 0) return undefined;
+
+    const targetNodeId = pendingScrollNodeRef.current;
+    if (targetNodeId) {
+      const raf = requestAnimationFrame(() => {
+        if (scrollCanvasToNode(targetNodeId, "smooth")) {
+          pendingScrollNodeRef.current = null;
+        }
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+
+    if (waveFilter === "all" && autoScrolledMissionRef.current !== activeMission.key) {
+      autoScrolledMissionRef.current = activeMission.key;
+      const raf = requestAnimationFrame(() => {
+        scrollCanvasToLatest("auto");
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+    return undefined;
+  }, [
+    isOpen,
+    activeMission?.key,
+    graph?.waves.length,
+    waveFilter,
+    scrollCanvasToLatest,
+    scrollCanvasToNode,
+  ]);
+
   const flashBanner = (msg: string) => {
     setFeedbackBanner(msg);
     setTimeout(() => {
@@ -2089,7 +2161,12 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
     if (routeMission) {
       setSelectedMissionKey(routeMission.key);
       setSelectedNodeId(routeMission.currentThreadId || routeMission.rootThreadId);
+      pendingScrollNodeRef.current =
+        routeMission.isChildRoute && routeMission.currentThreadId
+          ? routeMission.currentThreadId
+          : null;
     }
+    autoScrolledMissionRef.current = null;
     setIsOpen(true);
   };
 
@@ -2097,6 +2174,18 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
     setSelectedMissionKey(mission.key);
     setSelectedNodeId(focusNodeId || mission.rootThreadId);
     setWaveFilter("all");
+    if (focusNodeId && focusNodeId !== mission.rootThreadId) {
+      pendingScrollNodeRef.current = focusNodeId;
+      autoScrolledMissionRef.current = mission.key;
+      requestAnimationFrame(() => {
+        if (scrollCanvasToNode(focusNodeId, "smooth")) {
+          pendingScrollNodeRef.current = null;
+        }
+      });
+    } else {
+      pendingScrollNodeRef.current = null;
+      autoScrolledMissionRef.current = null;
+    }
   };
 
   const handleJumpToThread = (node: MissionNode) => {
@@ -2912,7 +3001,7 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
                               </div>
                             </button>
                             {isSelected && m.childPreviews.length > 0 ? (
-                              <div className="t3m-nav-children">
+                              <div className="t3m-nav-children" ref={navChildrenRef}>
                                 {m.childPreviews.map((child) => {
                                   const liveStatus =
                                     (graph && graph.nodesById.get(child.id)?.status) ||
@@ -3186,8 +3275,39 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
                               </div>
                             ) : null}
                           </div>
+                          {graph.waves.length > 0 ? (
+                            <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                              <button
+                                type="button"
+                                className="t3m-policy-quick-btn"
+                                onClick={() => {
+                                  setWaveFilter("all");
+                                  requestAnimationFrame(() =>
+                                    canvasScrollRef.current?.scrollTo({
+                                      top: 0,
+                                      behavior: "smooth",
+                                    }),
+                                  );
+                                }}
+                                title="滚动到顶部主会话卡片"
+                              >
+                                ↑ 主会话
+                              </button>
+                              <button
+                                type="button"
+                                className="t3m-policy-quick-btn"
+                                onClick={() => {
+                                  setWaveFilter("all");
+                                  requestAnimationFrame(() => scrollCanvasToLatest("smooth"));
+                                }}
+                                title="滚动到底部最新波次"
+                              >
+                                ↓ 最新波次 (W{graph.waves[graph.waves.length - 1]?.waveIndex})
+                              </button>
+                            </div>
+                          ) : null}
                         </div>
-                        <div className="t3m-canvas-scroll">
+                        <div className="t3m-canvas-scroll" ref={canvasScrollRef}>
                           <WaveSwimlaneTopology
                             graph={graph}
                             waveFilter={waveFilter}
