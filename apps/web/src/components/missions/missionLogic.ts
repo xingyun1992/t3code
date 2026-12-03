@@ -4,7 +4,8 @@
  */
 
 export const MISSION_MARKER = "T3_MISSION_BOARD";
-const WAVE_TIME_GAP_MS = 90_000;
+const WAVE_TIME_GAP_MS = 5 * 60_000;
+const MCP_BATCH_TIME_GAP_MS = 15 * 60_000;
 
 const ACTIVE_RUN_STATUSES = new Set([
   "preparing",
@@ -34,6 +35,8 @@ export interface MissionShellLike {
   readonly status?: string | null;
   readonly activityRunStatus?: string | null;
   readonly latestRunId?: string | null;
+  readonly latestRunRequestedAt?: unknown;
+  readonly latestRunStartedAt?: unknown;
   readonly latestRunCompletedAt?: unknown;
   readonly settledAt?: unknown;
   readonly latestRun?: { readonly status?: string | null; readonly completedAt?: unknown } | null;
@@ -51,7 +54,11 @@ export interface MissionShellLike {
     readonly relationshipToParent?: string | null;
   } | null;
   readonly delegatedFrom?: { readonly threadId?: string | null } | null;
-  readonly forkedFrom?: { readonly type?: string | null; readonly threadId?: string | null } | null;
+  readonly forkedFrom?: {
+    readonly type?: string | null;
+    readonly threadId?: string | null;
+    readonly nodeId?: string | null;
+  } | null;
 }
 
 export interface MissionProjectLike {
@@ -168,7 +175,8 @@ export interface MissionNode {
   readonly worktreePath: string | null;
   readonly createdAtMs: number | null;
   readonly elapsedMs: number | null;
-  readonly parentRunId: string | null;
+  parentRunId: string | null;
+  mcpBatchId?: string | null;
   waveIndex: number;
   depth: number;
   readonly brief: string;
@@ -241,11 +249,18 @@ export function parseIsoMs(value: unknown): number | null {
     return Number.isFinite(ms) ? ms : null;
   }
   if (typeof value === "object" && value !== null) {
+    if ("epochMilliseconds" in value) {
+      const epoch = (value as { epochMilliseconds?: unknown }).epochMilliseconds;
+      if (typeof epoch === "number" && Number.isFinite(epoch)) return epoch;
+    }
     if ("epochMillis" in value) {
       const epoch = (value as { epochMillis?: unknown }).epochMillis;
       if (typeof epoch === "number" && Number.isFinite(epoch)) return epoch;
     }
-    if ("toEpochMillis" in value && typeof (value as { toEpochMillis?: unknown }).toEpochMillis === "function") {
+    if (
+      "toEpochMillis" in value &&
+      typeof (value as { toEpochMillis?: unknown }).toEpochMillis === "function"
+    ) {
       try {
         const ms = (value as { toEpochMillis: () => unknown }).toEpochMillis();
         if (typeof ms === "number" && Number.isFinite(ms)) return ms;
@@ -253,10 +268,27 @@ export function parseIsoMs(value: unknown): number | null {
         // Ignore custom objects with failing method.
       }
     }
+    if ("toJSON" in value && typeof (value as { toJSON?: unknown }).toJSON === "function") {
+      try {
+        const json = (value as { toJSON: () => unknown }).toJSON();
+        if (typeof json === "string") {
+          const ms = Date.parse(json);
+          if (Number.isFinite(ms)) return ms;
+        }
+      } catch {
+        // Ignore non-ISO toJSON implementations.
+      }
+    }
   }
   if (typeof value !== "string" || !value) return null;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
+}
+
+function extractMcpDispatchBatchId(idOrNodeId: string | null | undefined): string | null {
+  if (typeof idOrNodeId !== "string" || !idOrNodeId) return null;
+  const m = /command(?:%3A|:)mcp(?:%3A|:)([0-9a-f-]{16,})(?:%3A|:)/i.exec(idOrNodeId);
+  return m?.[1] ? m[1].toLowerCase() : null;
 }
 
 export function formatDurationMs(ms: number | null | undefined): string {
@@ -1123,12 +1155,20 @@ export function buildMissionGraph({
     const details = extractThreadTextDetails(childProj, sub, status);
     const startedMs =
       parseIsoMs(
-        sub?.startedAt ?? sub?.createdAt ?? shell?.createdAt ?? childProj?.thread?.createdAt,
+        sub?.startedAt ??
+          sub?.createdAt ??
+          shell?.createdAt ??
+          childProj?.thread?.createdAt ??
+          shell?.latestRunRequestedAt ??
+          shell?.latestRunStartedAt ??
+          shell?.updatedAt,
       ) ?? null;
     const completedMs = isNodeActive(status)
       ? nowMs
       : (parseIsoMs(sub?.completedAt ?? latestChildRun?.completedAt ?? shell?.updatedAt) ??
         startedMs);
+    const mcpBatchId =
+      extractMcpDispatchBatchId(shell?.forkedFrom?.nodeId) ?? extractMcpDispatchBatchId(childId);
 
     const roleRaw = sub?.role ?? (kind === "fork" ? "fork" : "subagent");
     nodesById.set(childId, {
@@ -1157,6 +1197,7 @@ export function buildMissionGraph({
       elapsedMs:
         startedMs !== null && completedMs !== null ? Math.max(0, completedMs - startedMs) : null,
       parentRunId: sub?.runId ?? null,
+      mcpBatchId,
       waveIndex: 1,
       depth: 1,
       brief: details.brief,
@@ -1343,8 +1384,25 @@ function assignWavesToChildren(
   runOrderMap: ReadonlyMap<string, number>,
 ): void {
   if (directChildren.length === 0) return;
+
+  for (const node of directChildren) {
+    if (node.parentRunId || !node.mcpBatchId || node.createdAtMs === null) continue;
+    for (const peer of directChildren) {
+      if (
+        peer.parentRunId &&
+        peer.mcpBatchId === node.mcpBatchId &&
+        peer.createdAtMs !== null &&
+        Math.abs(peer.createdAtMs - node.createdAtMs) <= MCP_BATCH_TIME_GAP_MS
+      ) {
+        node.parentRunId = peer.parentRunId;
+        break;
+      }
+    }
+  }
+
   let currentWave = 0;
   let prevGroupKey: string | null = null;
+  let prevMcpBatch: string | null = null;
   let prevCreatedMs: number | null = null;
 
   for (const child of directChildren) {
@@ -1359,13 +1417,20 @@ function assignWavesToChildren(
         currentWave += 1;
         prevGroupKey = groupKey;
       }
-    } else if (
-      prevCreatedMs === null ||
-      prevGroupKey !== null ||
-      (child.createdAtMs !== null && child.createdAtMs - prevCreatedMs > WAVE_TIME_GAP_MS)
-    ) {
-      currentWave += 1;
-      prevGroupKey = null;
+      prevMcpBatch = child.mcpBatchId ?? null;
+    } else {
+      const sameMcpBatch = Boolean(child.mcpBatchId) && child.mcpBatchId === prevMcpBatch;
+      const gapLimit = sameMcpBatch ? MCP_BATCH_TIME_GAP_MS : WAVE_TIME_GAP_MS;
+      const hasTimeJump =
+        child.createdAtMs !== null &&
+        prevCreatedMs !== null &&
+        child.createdAtMs - prevCreatedMs > gapLimit;
+
+      if (currentWave === 0 || prevGroupKey !== null || hasTimeJump) {
+        currentWave += 1;
+        prevGroupKey = null;
+      }
+      prevMcpBatch = child.mcpBatchId ?? null;
     }
 
     child.waveIndex = Math.max(1, currentWave);
@@ -1375,6 +1440,7 @@ function assignWavesToChildren(
 
 export interface MissionPolicy {
   readonly autoLoop: boolean;
+  readonly forceParallel: boolean;
   readonly maxWaves: number;
   readonly maxConcurrency: number;
   readonly useWorktrees: boolean;
@@ -1417,6 +1483,7 @@ export interface MissionBoundScheduledTaskLike {
 
 export const DEFAULT_MISSION_POLICY: MissionPolicy = Object.freeze({
   autoLoop: true,
+  forceParallel: true,
   maxWaves: 6,
   maxConcurrency: 3,
   useWorktrees: true,
@@ -1467,6 +1534,7 @@ export function normalizeMissionPolicy(
 
   return {
     autoLoop: typeof src.autoLoop === "boolean" ? src.autoLoop : true,
+    forceParallel: typeof src.forceParallel === "boolean" ? src.forceParallel : true,
     maxWaves,
     maxConcurrency,
     useWorktrees: typeof src.useWorktrees === "boolean" ? src.useWorktrees : true,
@@ -1620,11 +1688,15 @@ export function buildWatchdogTaskPrompt(
   if (p.acceptanceCriteria.trim()) {
     lines.push(`3. 严格对照以下验收标准逐项核对：\n${p.acceptanceCriteria.trim()}`);
   }
+  const parallelHint =
+    p.forceParallel && p.maxConcurrency > 1
+      ? `，**强制并发**：同轮一次性并发派发 ${Math.min(2, p.maxConcurrency)}～${p.maxConcurrency} 个互不冲突子会话（严禁逐个串行派发）`
+      : `，单波并行上限 ${p.maxConcurrency} 个`;
   lines.push(
     remaining <= 0
       ? `4. **⛔ 已达轮次硬上限（${currentWave}/${p.maxWaves} 波，剩余 0 波）**：严禁再调用 \`delegate_task\` 派发新波次！请收齐当前在跑子任务后汇总交付清单并停止循环。`
       : p.autoLoop
-        ? `4. **循环推进规则（已开启 · 严格按系统累计波次计数）**：以系统累计波次（已含历史全部子会话批次，基准 ${currentWave}/${p.maxWaves} 波，剩余最多再派发 ${remaining} 波）为准——严禁以你自己的批次号重新从 1 计数。若当前波次已全部闭环、尚未满足结束标志且未触达总上限 ${p.maxWaves} 波，请自动拆解并派发下一波次（单波并行上限 ${p.maxConcurrency} 个${p.useWorktrees ? "，编码任务强制使用 worktree 隔离" : ""}）。`
+        ? `4. **循环推进规则（已开启 · 严格按系统累计波次计数）**：以系统累计波次（已含历史全部子会话批次，基准 ${currentWave}/${p.maxWaves} 波，剩余最多再派发 ${remaining} 波）为准——严禁以你自己的批次号重新从 1 计数。若当前波次已全部闭环、尚未满足结束标志且未触达总上限 ${p.maxWaves} 波，请自动拆解并派发下一波次（\`mode: "async"\`${parallelHint}${p.useWorktrees ? "，编码任务强制使用 worktree 隔离" : ""}）。`
         : "4. **自动循环已暂停**：若当前波次已完成，仅汇总验收结果，不要自动派发下一波次，等待人工确认。",
   );
   lines.push(
@@ -1648,8 +1720,12 @@ export function buildPolicyUpdatePrompt(
   if (remaining <= 0) {
     return buildWaveCapBreakerPrompt(p, { currentWave, missionTitle });
   }
+  const parallelText =
+    p.forceParallel && p.maxConcurrency > 1
+      ? `，**强制同轮并发派发 ${Math.min(2, p.maxConcurrency)}～${p.maxConcurrency} 个互不冲突子会话**（\`mode: "async"\`，严禁 1 个 1 个串行派发）`
+      : `，单波最多并行 **${p.maxConcurrency} 个**子会话`;
   const loopText = p.autoLoop
-    ? `**开启自动循环**（系统累计已跑 **${currentWave} 波**（含历史全部子会话批次），总上限 **${p.maxWaves} 波**，**从现在起最多还可再派发 ${remaining} 波**，单波最多并行 **${p.maxConcurrency} 个**子会话${p.useWorktrees ? "，编码类强制 Git Worktree 隔离" : ""}；请严格以系统累计波次为准，不得以你自己的内部批次编号另算）`
+    ? `**开启自动循环**（系统累计已跑 **${currentWave} 波**（含历史全部子会话批次），总上限 **${p.maxWaves} 波**，**从现在起最多还可再派发 ${remaining} 波**${parallelText}${p.useWorktrees ? "，编码类强制 Git Worktree 隔离" : ""}；请严格以系统累计波次为准，不得以你自己的内部批次编号另算）`
     : `**关闭自动循环**（系统累计已跑 **${currentWave} 波**，总上限 ${p.maxWaves} 波；请在本波次进行中的子会话汇报汇总完成后**暂停派发下一波**，等待人工确认）`;
   const verifySection = [
     p.verificationCommand.trim()
@@ -1690,6 +1766,7 @@ export function buildCoordinatorPrompt({
   goal,
   maxWaves = 5,
   maxConcurrency = 3,
+  forceParallel = true,
   autoLoop = true,
   useWorktrees = true,
   enableWatchdog = true,
@@ -1701,6 +1778,7 @@ export function buildCoordinatorPrompt({
   readonly goal: string;
   readonly maxWaves?: number;
   readonly maxConcurrency?: number;
+  readonly forceParallel?: boolean;
   readonly autoLoop?: boolean;
   readonly useWorktrees?: boolean;
   readonly enableWatchdog?: boolean;
@@ -1710,11 +1788,15 @@ export function buildCoordinatorPrompt({
   readonly completionMarker?: string;
 }): string {
   const cleanGoal = String(goal ?? "").trim();
-  const safeMaxWaves = Math.max(1, Math.min(30, Number(maxWaves) || 5));
+  const safeMaxWaves = Math.max(1, Math.min(50, Number(maxWaves) || 5));
   const safeConcurrency = Math.max(1, Math.min(8, Number(maxConcurrency) || 3));
   const isolationRule = useWorktrees
     ? '编码或改文件的子会话统一传入 `isolation: "worktree"`，保证各子会话在独立 Git Worktree 分支并行推进、互不踩代码；只读调研/审查可用 `isolation: "shared"`。'
     : '只读调研可用共享目录；若多个子会话会修改重叠文件，请使用 `isolation: "worktree"` 隔离。';
+  const parallelRule =
+    forceParallel && safeConcurrency > 1
+      ? `**强制并发派发（严禁串行逐个派发）**：每一波次必须在**同一个回复轮次内**一次性并行调用多个 \`delegate_task(mode: "async")\`（目标每波同时并发 **${Math.min(2, safeConcurrency)}～${safeConcurrency} 个**互不冲突的子会话，除非全局剩余任务数少于 2 个）；严禁只派 1 个子会话就等待它跑完再派第 2 个！`
+      : `同一波次内互不依赖的多个子任务可在同一轮并发调用最多 ${safeConcurrency} 个 \`delegate_task(mode: "async")\`，派发完后结束当前轮次，等待子会话自动唤醒汇报。`;
   const verifyLine = verificationCommand.trim()
     ? `- 集成验收命令：每波合并或收尾前执行 \`${verificationCommand.trim()}\` 验证通过后再解锁下一波。`
     : "- 集成验收：每波收到子会话汇报后，检查改动冲突并运行项目现有的类型检查或单元测试，确认健康后再推进下一波。";
@@ -1748,9 +1830,9 @@ ${cleanGoal}
 
 2. **并行派发与汇报契约**：
    - ${isolationRule}
+   - ${parallelRule}
    - 每个子任务的颗粒度控制在 10～25 分钟可独立闭环的里程碑，在 \`task\` 指令末尾明确要求子会话结束时按以下结构汇报：
      \`【完成摘要】 / 【改动文件与分支】 / 【验证结果】 / 【风险或需主会话拍板项】\`。
-   - 同一波次内互不依赖的多个子任务请在同一轮并发调用多个 \`delegate_task(mode: "async")\`，派发完后结束你当前轮次，等待子会话自动唤醒汇报。
 
 3. **闭环推进、验收标准与结束标志**：
    ${loopRule}

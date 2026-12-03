@@ -319,6 +319,110 @@ describe("missionLogic", () => {
     );
   });
 
+  it("parses Effect v4 epochMilliseconds and groups truncated older Wave 1 ahead of newer Wave 2", () => {
+    expect(parseIsoMs({ _tag: "Utc", epochMilliseconds: 1796229016209 })).toBe(1796229016209);
+    expect(parseIsoMs({ toJSON: () => "2026-12-02T16:30:16.209Z" })).toBe(
+      Date.parse("2026-12-02T16:30:16.209Z"),
+    );
+
+    const w1Base = Date.parse("2026-12-02T16:30:16.209Z");
+    const w2Base = Date.parse("2026-12-03T00:27:05.248Z");
+    const graph = buildMissionGraph({
+      rootThreadId: "root-wh",
+      environmentId: "env-1",
+      familyThreads: [
+        {
+          id: "root-wh",
+          environmentId: "env-1",
+          title: "迁移仓库与物流菜单功能",
+          status: "running",
+          createdAt: { _tag: "Utc", epochMilliseconds: w1Base - 120_000 },
+          lineage: { rootThreadId: "root-wh", parentThreadId: null, relationshipToParent: null },
+        },
+        {
+          id: "thread:delegated-task:command%3Amcp%3Af3c4b793-dd8d-48ec-8c82-89b5fa52b007%3Adelegate-task%3Awh-01",
+          environmentId: "env-1",
+          title: "仓库完整迁移 01",
+          status: "completed",
+          createdAt: { _tag: "Utc", epochMilliseconds: w1Base },
+          lineage: { rootThreadId: "root-wh", parentThreadId: "root-wh", relationshipToParent: "subagent" },
+        },
+        {
+          id: "thread:delegated-task:command%3Amcp%3Af3c4b793-dd8d-48ec-8c82-89b5fa52b007%3Adelegate-task%3Awh-02",
+          environmentId: "env-1",
+          title: "仓库完整迁移 02",
+          status: "failed",
+          createdAt: { _tag: "Utc", epochMilliseconds: w1Base + 198_000 },
+          lineage: { rootThreadId: "root-wh", parentThreadId: "root-wh", relationshipToParent: "subagent" },
+        },
+        {
+          id: "thread:delegated-task:command%3Amcp%3Af3c4b793-dd8d-48ec-8c82-89b5fa52b007%3Adelegate-task%3Awh-03",
+          environmentId: "env-1",
+          title: "仓库完整迁移 03",
+          status: "completed",
+          createdAt: { _tag: "Utc", epochMilliseconds: w1Base + 210_000 },
+          lineage: { rootThreadId: "root-wh", parentThreadId: "root-wh", relationshipToParent: "subagent" },
+        },
+        {
+          id: "thread:delegated-task:command%3Amcp%3Acba7fe24-1451-4934-a0b4-d1e9d7c7ca87%3Adelegate-task%3Aw2-01",
+          environmentId: "env-1",
+          title: "仓库第 2 波 · 01",
+          status: "running",
+          createdAt: { _tag: "Utc", epochMilliseconds: w2Base },
+          lineage: { rootThreadId: "root-wh", parentThreadId: "root-wh", relationshipToParent: "subagent" },
+        },
+        {
+          id: "thread:delegated-task:command%3Amcp%3Acba7fe24-1451-4934-a0b4-d1e9d7c7ca87%3Adelegate-task%3Aw2-02",
+          environmentId: "env-1",
+          title: "仓库第 2 波 · 02",
+          status: "running",
+          createdAt: { _tag: "Utc", epochMilliseconds: w2Base + 10_000 },
+          lineage: { rootThreadId: "root-wh", parentThreadId: "root-wh", relationshipToParent: "subagent" },
+        },
+      ],
+      projectionsById: new Map([
+        [
+          "root-wh",
+          {
+            runs: [{ id: "run:21", ordinal: 21, status: "completed" }],
+            subagents: [
+              {
+                id: "sa-w1-failed",
+                runId: "run:1",
+                childThreadId:
+                  "thread:delegated-task:command%3Amcp%3Af3c4b793-dd8d-48ec-8c82-89b5fa52b007%3Adelegate-task%3Awh-02",
+                status: "failed",
+                startedAt: { _tag: "Utc", epochMilliseconds: w1Base + 198_000 },
+              },
+              {
+                id: "sa-w2-1",
+                runId: "run:21",
+                childThreadId:
+                  "thread:delegated-task:command%3Amcp%3Acba7fe24-1451-4934-a0b4-d1e9d7c7ca87%3Adelegate-task%3Aw2-01",
+                status: "running",
+                startedAt: { _tag: "Utc", epochMilliseconds: w2Base },
+              },
+              {
+                id: "sa-w2-2",
+                runId: "run:21",
+                childThreadId:
+                  "thread:delegated-task:command%3Amcp%3Acba7fe24-1451-4934-a0b4-d1e9d7c7ca87%3Adelegate-task%3Aw2-02",
+                status: "running",
+                startedAt: { _tag: "Utc", epochMilliseconds: w2Base + 10_000 },
+              },
+            ],
+          },
+        ],
+      ]),
+    });
+
+    expect(graph.waves).toHaveLength(2);
+    expect(graph.waves[0]?.nodes).toHaveLength(3);
+    expect(graph.waves[1]?.nodes).toHaveLength(2);
+    expect(graph.waves[0]?.nodes[0]?.title).toBe("仓库完整迁移 01");
+    expect(graph.waves[1]?.nodes[0]?.title).toBe("仓库第 2 波 · 01");
+  });
+
   it("generates coordinator prompt and extracts checkpoint/review diffs", () => {
     const prompt = buildCoordinatorPrompt({
       goal: "实现订单导出",

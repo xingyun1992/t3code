@@ -578,25 +578,93 @@ interface ProjectOption {
   readonly archivedAt?: unknown;
 }
 
+interface ModelOptionEntry {
+  readonly key: string;
+  readonly instanceId: string;
+  readonly model: string;
+  readonly label: string;
+}
+
+function collectModelOptionsForEnv(
+  envId: string | null | undefined,
+  allShells: ReadonlyArray<MissionShellLike>,
+): ModelOptionEntry[] {
+  const options: ModelOptionEntry[] = [];
+  const seen = new Set<string>();
+  try {
+    if (envId) {
+      const providers = appAtomRegistry.get(
+        serverEnvironment.providersValueAtom(EnvironmentId.make(envId)),
+      );
+      if (Array.isArray(providers)) {
+        for (const p of providers) {
+          if (!p?.enabled || !p.instanceId) continue;
+          const models = Array.isArray(p.models) ? p.models : [];
+          for (const m of models) {
+            const slug = m?.slug;
+            if (!slug) continue;
+            const key = `${p.instanceId}::${slug}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            options.push({
+              key,
+              instanceId: p.instanceId,
+              model: slug,
+              label: `${p.provider || p.instanceId} · ${m.name || slug}`,
+            });
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore provider atom read errors and fall back to existing thread models.
+  }
+
+  for (const s of allShells) {
+    if (envId && s?.environmentId && s.environmentId !== envId) continue;
+    const ms = s?.modelSelection as { instanceId?: string; model?: string } | null | undefined;
+    if (ms && typeof ms === "object" && ms.instanceId && ms.model) {
+      const key = `${ms.instanceId}::${ms.model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      options.push({
+        key,
+        instanceId: ms.instanceId,
+        model: ms.model,
+        label: `${ms.model}（最近使用）`,
+      });
+    }
+  }
+  return options;
+}
+
 function NewMissionModal({
   projects,
   defaultProjectId,
+  allShells,
   onClose,
   onCreate,
 }: {
   readonly projects: ReadonlyArray<ProjectOption>;
   readonly defaultProjectId: string | null;
+  readonly allShells: ReadonlyArray<MissionShellLike>;
   readonly onClose: () => void;
   readonly onCreate: (payload: {
     readonly project: ProjectOption | undefined;
+    readonly modelSelection: ModelSelection;
     readonly title: string;
     readonly goal: string;
+    readonly autoLoop: boolean;
+    readonly forceParallel: boolean;
     readonly maxWaves: number;
+    readonly maxConcurrency: number;
     readonly watchdogMinutes: number;
     readonly useWorktrees: boolean;
     readonly enableWatchdog: boolean;
     readonly verificationCommand: string;
-  }) => Promise<void>;
+    readonly acceptanceCriteria: string;
+    readonly completionMarker: string;
+  }) => Promise<{ readonly ok: boolean; readonly error?: string }>;
 }) {
   const activeProjects = useMemo(
     () => projects.filter((p) => p && p.archivedAt == null),
@@ -605,32 +673,82 @@ function NewMissionModal({
   const [projectId, setProjectId] = useState(
     () => defaultProjectId || activeProjects[0]?.id || "",
   );
+  const selectedProj = useMemo(
+    () => activeProjects.find((p) => p.id === projectId) ?? activeProjects[0] ?? null,
+    [activeProjects, projectId],
+  );
+  const modelOptions = useMemo(
+    () => collectModelOptionsForEnv(selectedProj?.environmentId, allShells),
+    [selectedProj?.environmentId, allShells],
+  );
+  const [modelKey, setModelKey] = useState(() => modelOptions[0]?.key || "");
+  useEffect(() => {
+    if (modelOptions.length > 0 && !modelOptions.some((m) => m.key === modelKey)) {
+      setModelKey(modelOptions[0]?.key || "");
+    }
+  }, [modelOptions, modelKey]);
+
   const [title, setTitle] = useState("");
   const [goal, setGoal] = useState("");
-  const [maxWaves, setMaxWaves] = useState("5");
-  const [watchdogMinutes, setWatchdogMinutes] = useState("10");
+  const [autoLoop, setAutoLoop] = useState(true);
+  const [forceParallel, setForceParallel] = useState(true);
   const [useWorktrees, setUseWorktrees] = useState(true);
+  const [maxWaves, setMaxWaves] = useState("6");
+  const [maxConcurrency, setMaxConcurrency] = useState("3");
   const [enableWatchdog, setEnableWatchdog] = useState(true);
+  const [watchdogMinutes, setWatchdogMinutes] = useState("15");
   const [verificationCommand, setVerificationCommand] = useState("");
+  const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
+  const [completionMarker, setCompletionMarker] = useState("");
+  const [errorText, setErrorText] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!projectId || !goal.trim() || submitting) return;
+    if (submitting) return;
+    if (!selectedProj) {
+      setErrorText("请先选择一个所属项目。");
+      return;
+    }
+    if (!goal.trim()) {
+      setErrorText("请填写「大任务详细需求与交付标准」，再点击启动。");
+      return;
+    }
+    const chosen = modelOptions.find((m) => m.key === modelKey) ?? modelOptions[0] ?? null;
+    if (!chosen) {
+      setErrorText("未检测到可用模型，请先在 T3 设置中连接至少一个 Provider 模型。");
+      return;
+    }
+
+    setErrorText("");
     setSubmitting(true);
     try {
-      const selectedProj = activeProjects.find((p) => p.id === projectId);
-      await onCreate({
+      const result = await onCreate({
         project: selectedProj,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make(chosen.instanceId),
+          model: chosen.model,
+        },
         title: title.trim() || (goal.trim().split(/\r?\n/)[0] ?? "").slice(0, 42),
         goal: goal.trim(),
-        maxWaves: Number(maxWaves) || 5,
-        watchdogMinutes: Number(watchdogMinutes) || 10,
+        autoLoop,
+        forceParallel,
+        maxWaves: Math.max(1, Math.min(50, Number(maxWaves) || 6)),
+        maxConcurrency: Math.max(1, Math.min(8, Number(maxConcurrency) || 3)),
+        watchdogMinutes: Math.max(1, Math.min(180, Number(watchdogMinutes) || 15)),
         useWorktrees,
         enableWatchdog,
-        verificationCommand,
+        verificationCommand: verificationCommand.trim(),
+        acceptanceCriteria: acceptanceCriteria.trim(),
+        completionMarker: completionMarker.trim(),
       });
-      onClose();
+      if (result.ok) {
+        onClose();
+      } else {
+        setErrorText(result.error || "创建大任务失败，请检查模型和项目连接状态。");
+      }
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -639,120 +757,213 @@ function NewMissionModal({
   return (
     <div className="t3m-modal-backdrop" onClick={onClose}>
       <form
-        className="t3m-modal"
+        className="t3m-modal t3m-modal-wide"
+        data-testid="t3-custom-missions-new-modal"
         onClick={(e) => e.stopPropagation()}
         onSubmit={(e) => void handleSubmit(e)}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <h3 style={{ margin: 0, fontSize: "16px", fontWeight: 650 }}>
-            新建主从自动化编排大任务
-          </h3>
+          <div>
+            <h3 style={{ margin: 0, fontSize: "16px", fontWeight: 650 }}>
+              新建主从自动化编排大任务
+            </h3>
+            <div className="t3m-policy-hint" style={{ marginTop: "3px" }}>
+              与策略设置完全一致：创建时同步写入轮次硬上限、并发策略、原生定时巡检、验收标准与结束标志。
+            </div>
+          </div>
           <button type="button" className="t3m-btn t3m-btn-ghost" onClick={onClose}>
             关闭
           </button>
         </div>
 
-        <div className="t3m-field">
-          <label>所属项目</label>
-          <select
-            className="t3m-input"
-            value={projectId}
-            onChange={(e) => setProjectId(e.target.value)}
-            required
-          >
-            {activeProjects.map((p) => (
-              <option key={`${p.environmentId}:${p.id}`} value={p.id}>
-                {p.title || p.workspaceRoot || p.id}
-              </option>
-            ))}
-          </select>
-        </div>
+        {errorText ? <div className="t3m-breaker-alert">⚠ {errorText}</div> : null}
 
-        <div className="t3m-field">
-          <label>任务简称（可选，自动加 [编排] 前缀）</label>
-          <input
-            className="t3m-input"
-            placeholder="例如：重构多端权限系统与同步队列"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-          />
-        </div>
+        <div className="t3m-policy-section">
+          <div className="t3m-policy-section-title">基本信息与目标</div>
+          <div className="t3m-form-grid">
+            <div className="t3m-field">
+              <label>所属项目</label>
+              <select
+                className="t3m-input"
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+              >
+                {activeProjects.map((p) => (
+                  <option key={`${p.environmentId}:${p.id}`} value={p.id}>
+                    {p.title || p.workspaceRoot || p.id}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="t3m-field">
+              <label>主会话执行模型</label>
+              <select
+                className="t3m-input"
+                value={modelKey}
+                onChange={(e) => setModelKey(e.target.value)}
+              >
+                {modelOptions.length === 0 ? (
+                  <option value="">未找到可用模型</option>
+                ) : (
+                  modelOptions.map((m) => (
+                    <option key={m.key} value={m.key}>
+                      {m.label}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+          </div>
 
-        <div className="t3m-field">
-          <label>大任务详细需求与交付标准</label>
-          <textarea
-            className="t3m-textarea"
-            rows={5}
-            required
-            placeholder="描述你要完成的完整目标。主会话会自动将它拆成多个波次，并发创建 Worktree 子会话执行、收集汇报、验收合并并继续派发下一波，直到全部交付。"
-            value={goal}
-            onChange={(e) => setGoal(e.target.value)}
-          />
-        </div>
-
-        <div className="t3m-form-grid">
           <div className="t3m-field">
-            <label>最大循环波次上限（防死循环）</label>
+            <label>任务简称（可选，自动加 [编排] 前缀）</label>
+            <input
+              className="t3m-input"
+              placeholder="例如：重构仓库与物流全模块菜单"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+          </div>
+
+          <div className="t3m-field">
+            <label>大任务详细需求与交付目标 *</label>
+            <textarea
+              className="t3m-textarea"
+              rows={4}
+              placeholder="描述你要完成的完整目标。主会话会按你设置的并发度拆分为多个波次，并发创建独立 Worktree 子会话执行、验收合并并循环推进。"
+              value={goal}
+              onChange={(e) => {
+                setGoal(e.target.value);
+                if (errorText) setErrorText("");
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="t3m-policy-section">
+          <div className="t3m-policy-section-title">
+            <span>1. 循环模式、并发派发与轮次硬上限</span>
+            <span className="t3m-pill" data-status={autoLoop ? "running" : "idle"}>
+              {autoLoop ? "自动循环已开启" : "单轮后暂停确认"}
+            </span>
+          </div>
+          <label className="t3m-checkbox-row">
+            <input
+              type="checkbox"
+              checked={autoLoop}
+              onChange={(e) => setAutoLoop(e.target.checked)}
+            />
+            开启自动循环推进（每波次子会话全部汇报并验收通过后，自动拆解派发下一波）
+          </label>
+          <label className="t3m-checkbox-row">
+            <input
+              type="checkbox"
+              checked={forceParallel}
+              onChange={(e) => setForceParallel(e.target.checked)}
+            />
+            强制并发派发（同轮一次性派发多个独立子会话，严禁逐个串行执行）
+          </label>
+          <label className="t3m-checkbox-row">
+            <input
+              type="checkbox"
+              checked={useWorktrees}
+              onChange={(e) => setUseWorktrees(e.target.checked)}
+            />
+            编码类子会话强制启用 Git Worktree 独立分支隔离（防止多子会话改代码冲突）
+          </label>
+          <div className="t3m-form-grid">
+            <div className="t3m-field">
+              <label>总波次 / 轮次硬上限（到点自动熔断停派）</label>
+              <input
+                type="number"
+                min={1}
+                max={50}
+                className="t3m-input"
+                value={maxWaves}
+                onChange={(e) => setMaxWaves(e.target.value)}
+              />
+            </div>
+            <div className="t3m-field">
+              <label>单波最大并发子会话数</label>
+              <input
+                type="number"
+                min={1}
+                max={8}
+                className="t3m-input"
+                value={maxConcurrency}
+                onChange={(e) => setMaxConcurrency(e.target.value)}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="t3m-policy-section">
+          <div className="t3m-policy-section-title">2. 原生定时巡检任务（T3 Scheduled Task）</div>
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+            <label className="t3m-checkbox-row">
+              <input
+                type="checkbox"
+                checked={enableWatchdog}
+                onChange={(e) => setEnableWatchdog(e.target.checked)}
+              />
+              创建后自动绑定服务端定时巡检（每隔分钟唤醒核对进度并推进）：
+            </label>
             <input
               type="number"
               min={1}
-              max={15}
+              max={180}
+              disabled={!enableWatchdog}
               className="t3m-input"
-              value={maxWaves}
-              onChange={(e) => setMaxWaves(e.target.value)}
+              style={{ width: "78px" }}
+              value={watchdogMinutes}
+              onChange={(e) => setWatchdogMinutes(e.target.value)}
             />
+            <span style={{ fontSize: "12px", color: "var(--muted-foreground)" }}>分钟</span>
           </div>
+        </div>
+
+        <div className="t3m-policy-section">
+          <div className="t3m-policy-section-title">3. 验收标准与验收命令</div>
           <div className="t3m-field">
-            <label>集成验收测试命令（可选）</label>
+            <label>自动验收命令（可选，每波合并或收尾前执行）</label>
             <input
               className="t3m-input"
-              placeholder="例如：pnpm test 或 node --test"
+              placeholder="例如：yarn build && yarn node --test 或 pnpm test"
               value={verificationCommand}
               onChange={(e) => setVerificationCommand(e.target.value)}
             />
           </div>
+          <div className="t3m-field">
+            <label>验收标准（每行一条，主会话验收子任务时逐项核对）</label>
+            <textarea
+              className="t3m-textarea"
+              rows={3}
+              placeholder={"例如：\n1. 每个页面的逻辑、按钮、功能都已补全\n2. 样式规范与现有基准页面保持一致"}
+              value={acceptanceCriteria}
+              onChange={(e) => setAcceptanceCriteria(e.target.value)}
+            />
+          </div>
         </div>
 
-        <label className="t3m-checkbox-row">
-          <input
-            type="checkbox"
-            checked={useWorktrees}
-            onChange={(e) => setUseWorktrees(e.target.checked)}
-          />
-          编码类子会话强制启用 Git Worktree 独立分支隔离（强烈推荐，防止多子会话改代码冲突）
-        </label>
-
-        <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
-          <label className="t3m-checkbox-row">
-            <input
-              type="checkbox"
-              checked={enableWatchdog}
-              onChange={(e) => setEnableWatchdog(e.target.checked)}
+        <div className="t3m-policy-section">
+          <div className="t3m-policy-section-title">4. 结束标志 / 终止条件</div>
+          <div className="t3m-field">
+            <label>满足什么条件后停止循环并输出 [MISSION_COMPLETE]</label>
+            <textarea
+              className="t3m-textarea"
+              rows={2}
+              placeholder="例如：当全部页面验收通过且无阻塞缺项时，停止循环并停用定时巡检。"
+              value={completionMarker}
+              onChange={(e) => setCompletionMarker(e.target.value)}
             />
-            启用定时巡检看门狗（间隔分钟）：
-          </label>
-          {enableWatchdog ? (
-            <input
-              type="number"
-              min={2}
-              max={60}
-              className="t3m-input"
-              style={{ width: "76px" }}
-              value={watchdogMinutes}
-              onChange={(e) => setWatchdogMinutes(e.target.value)}
-            />
-          ) : null}
+          </div>
         </div>
 
         <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "4px" }}>
-          <button type="button" className="t3m-btn" onClick={onClose}>
+          <button type="button" className="t3m-btn" onClick={onClose} disabled={submitting}>
             取消
           </button>
-          <button
-            type="submit"
-            className="t3m-btn t3m-btn-primary"
-            disabled={submitting || !goal.trim() || !projectId}
-          >
+          <button type="submit" className="t3m-btn t3m-btn-primary" disabled={submitting}>
             {submitting ? "正在创建主会话…" : "启动主从自动循环"}
           </button>
         </div>
@@ -786,6 +997,7 @@ function MissionPolicyModal({
   readonly onDeleteTask: (task: MissionBoundScheduledTaskLike) => Promise<void>;
 }) {
   const [autoLoop, setAutoLoop] = useState(Boolean(policy.autoLoop));
+  const [forceParallel, setForceParallel] = useState(policy.forceParallel !== false);
   const [maxWaves, setMaxWaves] = useState(policy.maxWaves);
   const [maxConcurrency, setMaxConcurrency] = useState(policy.maxConcurrency);
   const [useWorktrees, setUseWorktrees] = useState(Boolean(policy.useWorktrees));
@@ -799,6 +1011,7 @@ function MissionPolicyModal({
 
   const collectDraft = (): MissionPolicy => ({
     autoLoop,
+    forceParallel,
     maxWaves: Math.max(1, Math.min(50, Number(maxWaves) || 6)),
     maxConcurrency: Math.max(1, Math.min(8, Number(maxConcurrency) || 3)),
     useWorktrees,
@@ -872,6 +1085,14 @@ function MissionPolicyModal({
               onChange={(e) => setAutoLoop(e.target.checked)}
             />
             开启自动循环推进（每波次子会话全部汇报并验收通过后，自动拆解派发下一波）
+          </label>
+          <label className="t3m-checkbox-row">
+            <input
+              type="checkbox"
+              checked={forceParallel}
+              onChange={(e) => setForceParallel(e.target.checked)}
+            />
+            强制并发派发（同轮一次性派发多个独立子会话，严禁逐个串行执行）
           </label>
           <label className="t3m-checkbox-row">
             <input
@@ -2278,33 +2499,50 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
 
   const handleCreateMission = async ({
     project,
+    modelSelection,
     title,
     goal,
+    autoLoop,
+    forceParallel,
     maxWaves,
+    maxConcurrency,
     watchdogMinutes,
     useWorktrees,
     enableWatchdog,
     verificationCommand,
+    acceptanceCriteria,
+    completionMarker,
   }: {
     readonly project: ProjectOption | undefined;
+    readonly modelSelection: ModelSelection;
     readonly title: string;
     readonly goal: string;
+    readonly autoLoop: boolean;
+    readonly forceParallel: boolean;
     readonly maxWaves: number;
+    readonly maxConcurrency: number;
     readonly watchdogMinutes: number;
     readonly useWorktrees: boolean;
     readonly enableWatchdog: boolean;
     readonly verificationCommand: string;
-  }) => {
-    if (!project) return;
+    readonly acceptanceCriteria: string;
+    readonly completionMarker: string;
+  }): Promise<{ readonly ok: boolean; readonly error?: string }> => {
+    if (!project) return { ok: false, error: "未选择所属项目" };
     const newTid = newThreadId();
     const missionTitle = title.startsWith("[编排]") ? title : `[编排] ${title}`;
     const promptText = buildCoordinatorPrompt({
       goal,
       maxWaves,
+      maxConcurrency,
+      forceParallel,
+      autoLoop,
       useWorktrees,
       enableWatchdog,
       watchdogMinutes,
       verificationCommand,
+      acceptanceCriteria,
+      completionMarker,
     });
     const activeProvider =
       providers.find((p) => p.enabled && p.status === "ready" && p.models.length > 0) ??
@@ -2314,25 +2552,29 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
       activeProvider?.models.find((m) => m.isDefault)?.slug ??
       activeProvider?.models[0]?.slug ??
       DEFAULT_MODEL;
-    const modelSelection = {
-      instanceId: activeProvider?.instanceId ?? ProviderInstanceId.make("codex"),
-      model: defaultModel,
-    };
+    const resolvedModelSelection: ModelSelection =
+      modelSelection?.instanceId && modelSelection?.model
+        ? modelSelection
+        : {
+            instanceId: activeProvider?.instanceId ?? ProviderInstanceId.make("codex"),
+            model: defaultModel,
+          };
     const createdAt = new Date().toISOString();
+    const envId = EnvironmentId.make(project.environmentId);
 
     const res = await startTurnCmd({
-      environmentId: EnvironmentId.make(project.environmentId),
+      environmentId: envId,
       input: {
         threadId: newTid,
         titleSeed: missionTitle,
-        modelSelection,
+        modelSelection: resolvedModelSelection,
         runtimeMode: "full-access",
         interactionMode: "default",
         bootstrap: {
           createThread: {
             projectId: ProjectId.make(project.id),
             title: missionTitle,
-            modelSelection,
+            modelSelection: resolvedModelSelection,
             runtimeMode: "full-access",
             interactionMode: "default",
             branch: project.defaultBranch ?? null,
@@ -2352,14 +2594,69 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
 
     if (res?._tag !== "Failure") {
       const newKey = `${project.environmentId ?? "local"}:${newTid}`;
+      const initialPolicy = normalizeMissionPolicy({
+        autoLoop,
+        forceParallel,
+        maxWaves,
+        maxConcurrency,
+        useWorktrees,
+        enableWatchdog,
+        watchdogMinutes,
+        verificationCommand,
+        acceptanceCriteria,
+        completionMarker,
+        scheduledTaskId: null,
+        breakerTrippedForCap: null,
+        breakerTrippedAt: 0,
+        updatedAt: Date.now(),
+      });
+
+      let savedTaskId: string | null = null;
+      if (enableWatchdog) {
+        const taskRes = await upsertScheduledTaskCmd({
+          environmentId: envId,
+          input: {
+            title: `[编排巡检] ${missionTitle.slice(0, 34)}`,
+            prompt: buildWatchdogTaskPrompt(initialPolicy, { missionTitle, currentWave: 1 }),
+            enabled: true,
+            schedule: {
+              type: "interval",
+              everyMs: Math.max(1, watchdogMinutes) * 60_000,
+            },
+            projectId: ProjectId.make(project.id),
+            threadId: newTid,
+            workspaceStrategy: { type: "root" },
+            modelSelection: resolvedModelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            creationSource: "web",
+          },
+        }).catch(() => null);
+        savedTaskId = taskRes?._tag === "Success" ? (taskRes.value?.task?.id ?? null) : null;
+      }
+
+      setPoliciesByKey((prev) => {
+        const updated = {
+          ...prev,
+          [newKey]: { ...initialPolicy, scheduledTaskId: savedTaskId, updatedAt: Date.now() },
+        };
+        writeStoredPolicies(updated);
+        return updated;
+      });
       setFamilyState({ rootKey: newKey, threads: [] });
       setSelectedMissionKey(newKey);
       setSelectedNodeId(newTid);
       setIsOpen(true);
-      flashBanner("已创建自动化大任务主会话，正在拆解并派发子会话…");
-    } else {
-      flashBanner("创建大任务失败，请检查项目连接状态");
+      flashBanner(
+        enableWatchdog
+          ? `已创建自动化大任务主会话，并绑定每 ${watchdogMinutes} 分钟原生定时巡检`
+          : "已创建自动化大任务主会话，正在拆解并并发派发子会话…",
+      );
+      return { ok: true };
     }
+
+    flashBanner("创建大任务失败，请检查项目连接状态与模型配置");
+    return { ok: false, error: "创建主会话失败，请检查模型与项目连接状态" };
   };
 
   const sidebarPortal = hosts.sidebarNav
@@ -3106,6 +3403,7 @@ function MissionControlHostInner({ router }: { readonly router: AppRouter }) {
               <NewMissionModal
                 projects={projects}
                 defaultProjectId={activeMission?.projectId ?? null}
+                allShells={allShells}
                 onClose={() => setShowNewModal(false)}
                 onCreate={handleCreateMission}
               />
